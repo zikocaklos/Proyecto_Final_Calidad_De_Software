@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Solicitar Turno</title>
+
+  <style>
+    /* =======================
+       🎨 ESTILOS GENERALES
+    ======================= */
+    * {
+      box-sizing: border-box;
+      font-family: Arial, Helvetica, sans-serif;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #f2f4f8;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 16px;
+    }
+
+    /* =======================
+       ⚠️ ALERTA DE RED
+    ======================= */
+    #red-alerta {
+      width: 100%;
+      max-width: 420px;
+      background: #ffe5e5;
+      color: #b00000;
+      padding: 12px;
+      border-radius: 8px;
+      margin-bottom: 16px;
+      text-align: center;
+      font-size: 14px;
+      display: none;
+    }
+
+    /* =======================
+       📦 CONTENEDORES
+    ======================= */
+    .contenedor__todo {
+      width: 100%;
+      max-width: 420px;
+    }
+
+    .contenedor__formulario {
+      background: #ffffff;
+      padding: 24px;
+      border-radius: 16px;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.08);
+    }
+
+    .contenedor__formulario h1 {
+      text-align: center;
+      margin-bottom: 24px;
+      color: #1e88e5;
+    }
+
+    /* =======================
+       📝 FORMULARIO
+    ======================= */
+    form {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    label {
+      font-size: 14px;
+      color: #444;
+    }
+
+    input,
+    select {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid #ccc;
+      font-size: 14px;
+      outline: none;
+      transition: border 0.2s, box-shadow 0.2s;
+    }
+
+    input:focus,
+    select:focus {
+      border-color: #1e88e5;
+      box-shadow: 0 0 0 2px rgba(30,136,229,0.15);
+    }
+
+    /* =======================
+       🚀 BOTÓN
+    ======================= */
+    #btn-submit {
+      margin-top: 12px;
+      padding: 14px;
+      border-radius: 10px;
+      border: none;
+      background: #1e88e5;
+      color: #fff;
+      font-size: 16px;
+      font-weight: bold;
+      cursor: pointer;
+      transition: background 0.2s, transform 0.1s;
+    }
+
+    #btn-submit:hover:not(:disabled) {
+      background: #1565c0;
+    }
+
+    #btn-submit:active:not(:disabled) {
+      transform: scale(0.98);
+    }
+
+    #btn-submit:disabled {
+      background: #9e9e9e;
+      cursor: not-allowed;
+    }
+
+    /* =======================
+       📱 RESPONSIVE
+    ======================= */
+    @media (max-width: 480px) {
+      .contenedor__formulario {
+        padding: 20px;
+        border-radius: 12px;
+      }
+
+      h1 {
+        font-size: 20px;
+      }
+    }
+  </style>
+</head>
+
+<body>
+
+  <div class="contenedor__todo">
+
+    <div id="red-alerta">
+      ⚠️ Este dispositivo NO está conectado a la red autorizada.<br>
+      No se pueden generar turnos.
+    </div>
+
+    <div class="contenedor__formulario">
+      <h1>Solicitar Turno</h1>
+
+      <form id="turno-form" autocomplete="off">
+
+        <label for="nombre">Nombre:</label>
+        <input type="text" id="nombre" name="nombre" placeholder="Nombre completo" required>
+
+        <label for="cedula">Cédula:</label>
+        <input type="number" id="cedula" name="cedula" placeholder="Cédula" required>
+
+        <label for="estudio">Tipo de Estudio:</label>
+        <select id="estudio" name="estudio" required>
+          <option value="Radiografía">Radiografía</option>
+          <option value="Mamografía">Mamografía</option>
+          <option value="Ecografía">Ecografía</option>
+          <option value="Osteodensitometría">Osteodensitometría</option>
+        </select>
+
+        <label for="financiamiento">Crédito:</label>
+        <select id="financiamiento" name="financiamiento" required>
+          <option value="EPS">EPS</option>
+          <option value="MP">Medicina Prepagada</option>
+          <option value="ASEG">Aseguradora</option>
+          <option value="PART">Particulares</option>
+          <option value="MAG">Magisterio</option>
+          <option value="IPS">IPS</option>
+          <option value="AGENDAMIENTO">AGENDAMIENTO</option>
+        </select>
+
+        <label for="preferencial">Preferencial:</label>
+        <select id="preferencial" name="preferencial" required>
+          <option value="SI">Sí</option>
+          <option value="NO">No</option>
+        </select>
+
+        <input type="submit" id="btn-submit" value="Solicitar Turno">
+
+      </form>
+    </div>
+  </div>
+
+  <script src="js/app.js"></script>
+</body>
+</html>

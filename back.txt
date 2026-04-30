@@ -1,0 +1,1879 @@
+// backend/config/db.js
+const mysql = require('mysql2');
+require('dotenv').config();
+
+const connection = mysql.createConnection({
+  host: process.env.DB_HOST,
+  port: process.env.DB_PORT,
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+  database: process.env.DB_NAME
+});
+
+connection.connect((err) => {
+  if (err) {
+    console.error('❌ Error al conectar a la base de datos:', err);
+    return;
+  }
+  console.log('✅ Conexión a la base de datos exitosa');
+});
+
+module.exports = connection;
+------------------
+readConfig
+const fs = require('fs');
+const path = require('path');
+const connection = require('../config/db');
+
+const configPath = path.join(__dirname, 'turnero_config.json');
+
+function cargarConfiguracion() {
+  try {
+    if (!fs.existsSync(configPath)) {
+      console.warn('⚠️ No se encontró turnero_config.json. Se usará configuración vacía.');
+      return null;
+    }
+
+    const data = fs.readFileSync(configPath, 'utf8');
+    const config = JSON.parse(data);
+
+    return config;
+  } catch (error) {
+    console.error('Error leyendo configuración:', error);
+    return null;
+  }
+}
+
+async function registrarEquipo(config) {
+  if (!config) return;
+
+  const { mac_address, rol, modulo } = config;
+  try {
+    const query = `
+      INSERT INTO equipos_activos (mac_address, modulo, rol, activo)
+      VALUES (?, ?, ?, TRUE)
+      ON DUPLICATE KEY UPDATE activo = TRUE, ultima_conexion = NOW()
+    `;
+
+    await connection.promise().query(query, [mac_address, modulo, rol]);
+    console.log(`✅ Equipo ${mac_address} registrado como ${rol} (${modulo})`);
+  } catch (error) {
+    console.error('Error registrando equipo:', error);
+  }
+}
+
+module.exports = { cargarConfiguracion, registrarEquipo };
+---------------
+// backend/config/session.js
+const session = require('express-session');
+
+module.exports = session({
+  secret: '1010150177', // cámbialo por algo más fuerte
+  resave: false,
+  saveUninitialized: false,
+  cookie: { secure: false } // ⚠️ true si usas HTTPS
+});
+-----------------
+// backend/middleware/strictAccess.js
+// Middleware que fuerza acceso estricto: cada sesión solo puede visitar su allowedPath.
+// Si intenta otra ruta HTML -> destruye sesión y redirige a /login.html
+
+const PUBLIC_HTML = new Set(['/login.html', '/index.html', '/nav.html']);
+
+module.exports = function strictAccessMiddleware() {
+  return (req, res, next) => {
+    // solo nos ocupamos de GET a archivos .html
+    if (!(req.method === 'GET' && req.path && req.path.endsWith('.html'))) {
+      return next();
+    }
+
+    // permitir siempre páginas públicas
+    if (PUBLIC_HTML.has(req.path)) return next();
+
+    // si no hay sesión -> redirigir al login
+    if (!(req.session && req.session.user)) {
+      if (req.xhr || (req.headers.accept && req.headers.accept.indexOf('json') > -1)) {
+        return res.status(401).json({ ok: false, message: 'No autenticado' });
+      }
+      return res.redirect('/login.html');
+    }
+
+    // si hay sesión, debe existir allowedPath y debe coincidir exactamente
+    const allowed = req.session.allowedPath;
+    if (allowed && allowed === req.path) {
+      return next(); // ok: puede acceder a su página
+    }
+
+    // intento de acceder a otra página -> destruir sesión y redirigir
+    return req.session.destroy(err => {
+      if (err) console.error('Error destruyendo sesión (strictAccess):', err);
+      if (res.clearCookie) res.clearCookie('connect.sid');
+      // opcional: si es XHR devolver 401/403
+      if (req.xhr || (req.headers.accept && req.headers.accept.indexOf('json') > -1)) {
+        return res.status(401).json({ ok: false, message: 'Sesión invalidada' });
+      }
+      return res.redirect('/login.html');
+    });
+  };
+};
+---------------------
+// backend/middleware/strictAccess.js
+const PUBLIC_HTML = new Set(['/login.html', '/index.html', '/nav.html', '/views/turnos.html']);
+
+module.exports = function strictAccessMiddleware() {
+  return (req, res, next) => {
+    // sólo nos interesan GET a archivos .html
+    if (!(req.method === 'GET' && req.path && req.path.endsWith('.html'))) {
+      return next();
+    }
+
+    // permitir siempre páginas públicas
+    if (PUBLIC_HTML.has(req.path)) return next();
+
+    // si no hay sesión -> redirigir a login
+    if (!(req.session && req.session.user)) {
+      if (req.xhr || (req.headers.accept && req.headers.accept.indexOf('json') > -1)) {
+        return res.status(401).json({ ok: false, message: 'No autenticado' });
+      }
+      return res.redirect('/login.html');
+    }
+
+    // si hay sesión, esperamos un array allowedPaths (si no existe, rechazar y destruir sesión)
+    const allowed = req.session.allowedPaths || [];
+    // ACEPTAR: exact match OR startsWith (por si permites un directorio)
+    const ok = allowed.some(a => {
+      if (!a) return false;
+      // normalizar: siempre comparar con path que comienza con '/'
+      const allowedPath = a.startsWith('/') ? a : '/' + a;
+      if (allowedPath === req.path) return true;
+      // si allowedPath termina en '/' o no tiene '.html', permitir prefijos (por ejemplo '/views/doc' permite '/views/doc/xyz')
+      if (req.path.startsWith(allowedPath)) return true;
+      return false;
+    });
+
+    // Debug log temporal
+    console.log('[STRICT] req.path=', req.path, ' user=', req.session.user && req.session.user.usuario, 'allowed=', allowed, 'ok=', ok);
+
+    if (ok) return next();
+
+    // intento de acceder a otra página -> destruir sesión y redirigir
+    return req.session.destroy(err => {
+      if (err) console.error('Error destruyendo sesión (strictAccess):', err);
+      if (res.clearCookie) res.clearCookie('connect.sid');
+      if (req.xhr || (req.headers.accept && req.headers.accept.indexOf('json') > -1)) {
+        return res.status(401).json({ ok: false, message: 'Sesión invalidada' });
+      }
+      return res.redirect('/login.html');
+    });
+  };
+};
+-----------------
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Pantalla de Turnos</title>
+  <style>
+    :root {
+      /* Colores y Estilos */
+      --color-primario: #004a7c; /* Azul oscuro, profesional */
+      --color-secundario: #0077b6; /* Azul brillante, para acentos */
+      --color-acento: #ff6f61; /* Rojo/Naranja vibrante para el turno actual */
+      --color-blanco: #ffffff;
+      --color-fondo: #e9ecef; /* Fondo claro */
+      --color-texto: #343a40; /* Texto oscuro */
+      --borde-redondeado: 10px;
+      --sombra: 0 6px 18px rgba(0, 0, 0, 0.1);
+      --sombra-fuerte: 0 10px 25px rgba(0, 0, 0, 0.2);
+    }
+
+    body {
+      margin: 0;
+      font-family: "Poppins", "Segoe UI", Arial, sans-serif;
+      background: var(--color-fondo);
+      color: var(--color-texto);
+      overflow: hidden;
+    }
+
+    .pantalla {
+      display: flex;
+      height: 100vh;
+      width: 100%;
+    }
+
+    /* PANEL IZQUIERDO */
+    .panel-izquierdo {
+      width: 38%; /* Un poco más de espacio */
+      background: var(--color-primario);
+      color: var(--color-blanco);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 30px;
+      box-shadow: var(--sombra-fuerte);
+      z-index: 1; /* Para que la sombra destaque */
+    }
+
+    .logo h2 {
+      margin: 0;
+      font-size: 2.5rem; /* Más prominente */
+      letter-spacing: 1px;
+      font-weight: 600;
+    }
+
+    .panel-izquierdo h3 {
+      text-transform: uppercase;
+      font-size: 1.1rem;
+      margin-top: 35px;
+      padding-bottom: 10px;
+      border-bottom: 3px solid var(--color-blanco);
+      width: 90%; /* Ajuste para centrar mejor el contenido */
+      text-align: center;
+      font-weight: 500;
+    }
+
+    table {
+      width: 90%;
+      border-collapse: separate; /* Cambiado a separate para el border-radius */
+      border-spacing: 0;
+      margin-top: 20px;
+      background: rgba(255, 255, 255, 0.15); /* Fondo más visible */
+      border-radius: var(--borde-redondeado);
+      overflow: hidden;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+    }
+
+    thead {
+      background: rgba(255, 255, 255, 0.3);
+      font-weight: bold;
+    }
+
+    th, td {
+      padding: 12px 10px;
+      text-align: center;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.2); /* Separación sutil */
+    }
+
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr:nth-child(odd) {
+      background: rgba(255, 255, 255, 0.1);
+    }
+
+    tbody tr:nth-child(even) {
+      background: rgba(255, 255, 255, 0.05);
+    }
+
+    td {
+      color: var(--color-blanco);
+      font-size: 1rem;
+      font-weight: 300;
+    }
+
+    .fecha-hora {
+      margin-top: auto;
+      font-size: 1rem;
+      font-weight: 500;
+      opacity: 1;
+      background: rgba(0,0,0,0.2); /* Fondo más oscuro para contraste */
+      padding: 10px 20px;
+      border-radius: var(--borde-redondeado);
+      box-shadow: 0 2px 5px rgba(0,0,0,0.3);
+    }
+
+    /* PANEL DERECHO */
+    .panel-derecho {
+      flex: 1;
+      background: var(--color-blanco);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0; /* padding 0 para que los elementos internos controlen el espacio */
+      position: relative;
+    }
+
+    .mensaje-rotativo {
+      width: 100%;
+      flex-grow: 1; /* Ocupa el espacio restante después del turno actual y la barra inferior */
+      background: linear-gradient(to bottom right, var(--color-secundario)dd, var(--color-primario)cc), url('../assets/montana.jpg') center/cover no-repeat;
+      color: #ffeb3b; /* Amarillo vibrante para el texto */
+      font-weight: 700;
+      font-size: 3rem; /* Letra más grande */
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      text-align: center;
+      padding: 20px;
+      text-shadow: 3px 3px 7px rgba(0,0,0,0.8);
+      animation: fadeIn 1.2s ease;
+    }
+
+    @keyframes fadeIn {
+      from { opacity: 0; transform: scale(0.98); }
+      to { opacity: 1; transform: scale(1); }
+    }
+
+    .turno-actual {
+      text-align: center;
+      background: var(--color-acento);
+      color: var(--color-blanco);
+      padding: 30px 0; /* Más padding vertical */
+      border-radius: var(--borde-redondeado);
+      width: 75%; /* Ligeramente más angosto */
+      box-shadow: var(--sombra-fuerte);
+      margin-top: -60px; /* Sube más sobre el mensaje rotativo */
+      position: relative;
+      z-index: 5;
+      animation: parpadeo 2s infinite alternate;
+      border: 5px solid var(--color-blanco); /* Borde blanco para mayor destaque */
+    }
+
+    @keyframes parpadeo {
+      0% { box-shadow: 0 0 15px rgba(255,111,97,0.7); }
+      100% { box-shadow: 0 0 35px rgba(255,111,97,1), 0 0 5px rgba(255,255,255,0.8); } /* Efecto de brillo más fuerte */
+    }
+
+    .turno-actual h3 {
+      margin: 0;
+      font-size: 1.7rem;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+    }
+
+    .turno-actual .modulo {
+      font-size: 2.8rem;
+      margin-top: 15px;
+      font-weight: 700;
+      text-shadow: 1px 1px 3px rgba(0,0,0,0.5);
+    }
+
+    .turno-actual .codigo {
+      font-size: 4rem; /* Más grande para máxima visibilidad */
+      font-weight: 900;
+      letter-spacing: 5px;
+      margin-top: 5px;
+      text-shadow: 1px 1px 5px rgba(0,0,0,0.7);
+    }
+
+    .barra-inferior {
+      width: 100%;
+      background: var(--color-secundario);
+      color: var(--color-blanco);
+      padding: 15px 0;
+      text-align: center;
+      font-size: 1.2rem;
+      letter-spacing: 0.5px;
+      box-shadow: 0 -4px 10px rgba(0,0,0,0.1);
+    }
+
+    marquee {
+      font-weight: 500;
+    }
+  </style>
+</head>
+<body>
+  <audio id="audio-recepcion" src="../assets/alerta.mp3" preload="auto"></audio>
+  <audio id="audio-llamado" src="../assets/alerta.mp3" preload="auto"></audio>
+
+  <div class="pantalla">
+    <div class="panel-izquierdo">
+      <div class="logo">
+        <h2>MiCentro Salud</h2>
+      </div>
+
+      <h3>Últimos turnos llamados</h3>
+      <table id="tabla-turnos">
+        <thead>
+          <tr>
+            <th>Módulo</th>
+            <th>Código</th>
+            <th>Paciente</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+
+      <div class="fecha-hora" id="fechaHora"></div>
+    </div>
+
+    <div class="panel-derecho">
+      <div class="mensaje-rotativo" id="mensajeRotativo">
+        <p>Ahora o nunca</p>
+      </div>
+
+      <div class="turno-actual">
+        <h3>LLAMANDO:</h3>
+        <div class="modulo">MÓDULO 1</div>
+        <div class="codigo">CIA-002</div>
+      </div>
+
+      <div class="barra-inferior">
+        <marquee behavior="scroll" direction="left">
+          Bienvenidos, nuestro horario de atención es de 7:00 AM a 6:00 PM | Atención amable y oportuna
+        </marquee>
+      </div>
+    </div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+  const socket = io();
+
+  // 🎵 Configurar audios
+  const audioRecep = document.getElementById('audio-recepcion');
+  const audioLlama = document.getElementById('audio-llamado');
+  audioRecep.playbackRate = 0.95;
+  audioLlama.playbackRate = 1.20;
+
+  // 🚀 Activar audio manualmente (necesario por políticas de Chrome)
+  document.addEventListener('click', () => {
+    [audioRecep, audioLlama].forEach(a => {
+      a.play().then(() => {
+        a.pause();
+        a.currentTime = 0;
+      });
+    });
+    alert("🔊 Sonido activado correctamente");
+  }, { once: true });
+
+  const norm = s => (s ?? '').toString().toLowerCase().trim();
+  function beep(el) {
+    try { el.pause(); el.currentTime = 0; } catch {}
+    el.play().catch(err => console.warn("⚠️ No se pudo reproducir sonido:", err));
+  }
+
+  // 🔁 Función para refrescar la tabla y el turno actual
+  async function obtenerTurnos() {
+    try {
+      const res = await fetch('/api/turnos-llamados');
+      const turnos = await res.json();
+
+      const turnosRecepcion = turnos.filter(t => norm(t.estado) === 'recepcion').slice(-5);
+      const turnosLlamados = turnos.filter(t => norm(t.estado) === 'llamado').slice(-1);
+
+      const tbody = document.querySelector('#tabla-turnos tbody');
+      tbody.innerHTML = '';
+      turnosRecepcion.forEach(t => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${t.recepcionista_id}</td><td>${t.estado}</td><td>${t.nombre_cliente}</td>`;
+        tbody.appendChild(tr);
+      });
+
+      if (turnosLlamados.length > 0) {
+        const turno = turnosLlamados[0];
+        document.querySelector('.modulo').textContent = turno.modulo_estudio ?? 'MÓDULO';
+        document.querySelector('.codigo').textContent = turno.estudio ?? '---';
+      }
+    } catch (e) {
+      console.error('Error al obtener turnos:', e);
+    }
+  }
+
+  // 🎯 Manejadores de eventos en tiempo real
+  socket.on('turno-llamado', data => {
+    console.log('📢 Turno llamado desde recepción:', data);
+    beep(audioRecep);
+    obtenerTurnos();
+  });
+
+  socket.on('turno-llamado-estudio', data => {
+    console.log('📢 Turno llamado desde estudio:', data);
+    beep(audioLlama);
+    obtenerTurnos();
+  });
+
+  // 🕓 Fecha y hora
+  function actualizarFechaHora() {
+    const f = new Date();
+    document.getElementById('fechaHora').textContent =
+      f.toLocaleDateString('es-CO', { weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric' }) +
+      ' | ' + f.toLocaleTimeString('es-CO');
+  }
+  setInterval(actualizarFechaHora, 1000);
+  actualizarFechaHora();
+
+  // 💬 Mensajes rotativos
+  const mensajes = [
+    'Ahora o nunca',
+    'No renuncies, todo lo grande toma tiempo',
+    'Atención con calidad humana',
+    'Tu bienestar es nuestra prioridad'
+  ];
+  let i = 0;
+  setInterval(() => {
+    document.getElementById('mensajeRotativo').innerHTML = `<p>${mensajes[i]}</p>`;
+    i = (i + 1) % mensajes.length;
+  }, 5000);
+
+  // Primera carga
+  obtenerTurnos();
+  </script>
+
+</body>
+</html>
+------------------------
+const express = require("express");
+const router = express.Router();
+const connection = require("../config/db");
+const ExcelJS = require("exceljs");
+const fs = require("fs");
+const path = require("path");
+
+// ===================================================
+// 🧠 FUNCIÓN AUXILIAR DE HISTORIAL
+// ===================================================
+async function registrarHistorial(req, accion) {
+  try {
+    const usuario = req.session?.user?.usuario || "admin";
+    await connection
+      .promise()
+      .query("INSERT INTO historial_admin (usuario, accion, fecha) VALUES (?, ?, NOW())", [
+        usuario,
+        accion,
+      ]);
+  } catch (err) {
+    console.error("Error al registrar historial:", err);
+  }
+}
+
+// ===================================================
+// 🧩 GESTIÓN DE USUARIOS
+// ===================================================
+
+// 🔹 Listar todos los usuarios
+router.get("/usuarios", async (req, res) => {
+  try {
+    const [rows] = await connection
+      .promise()
+      .query("SELECT id, usuario, cargo, modulo, creado_en FROM usuarios ORDER BY id ASC");
+    res.json(rows);
+  } catch (err) {
+    console.error("Error al obtener usuarios:", err);
+    res.status(500).json({ success: false, message: "Error al obtener usuarios" });
+  }
+});
+
+// 🔹 Crear un nuevo usuario
+router.post("/crear-usuario", async (req, res) => {
+  try {
+    const { usuario, password, cargo, modulo } = req.body;
+
+    if (!usuario || !password || !cargo) {
+      return res.status(400).json({ success: false, message: "Faltan datos requeridos" });
+    }
+
+    // Validar rango del módulo según el cargo
+    let moduloValido = 1;
+    if (cargo === "recep") moduloValido = Math.min(modulo, 4);
+    else if (cargo === "ecografia") moduloValido = Math.min(modulo, 3);
+    else moduloValido = 1;
+
+    await connection
+      .promise()
+      .query("INSERT INTO usuarios (usuario, password, cargo, modulo) VALUES (?, ?, ?, ?)", [
+        usuario,
+        password,
+        cargo,
+        moduloValido,
+      ]);
+
+    await registrarHistorial(req, `Creó usuario "${usuario}" (${cargo}, módulo ${moduloValido})`);
+    res.json({ success: true, message: "Usuario creado correctamente" });
+  } catch (err) {
+    console.error("Error al crear usuario:", err);
+    res.status(500).json({ success: false, message: "Error al crear usuario" });
+  }
+});
+
+// 🔹 Editar usuario
+router.put("/usuarios/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { usuario, password, cargo, modulo } = req.body;
+
+    if (!usuario || !cargo)
+      return res.status(400).json({ success: false, message: "Faltan datos" });
+
+    await connection
+      .promise()
+      .query("UPDATE usuarios SET usuario=?, password=?, cargo=?, modulo=? WHERE id=?", [
+        usuario,
+        password,
+        cargo,
+        modulo,
+        id,
+      ]);
+
+    await registrarHistorial(req, `Editó usuario "${usuario}"`);
+    res.json({ success: true, message: "Usuario actualizado correctamente" });
+  } catch (err) {
+    console.error("Error al editar usuario:", err);
+    res.status(500).json({ success: false, message: "Error al editar usuario" });
+  }
+});
+
+// 🔹 Eliminar usuario
+router.delete("/usuarios/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    const [u] = await connection.promise().query("SELECT usuario FROM usuarios WHERE id=?", [id]);
+    if (!u.length) return res.status(404).json({ success: false, message: "Usuario no encontrado" });
+
+    await connection.promise().query("DELETE FROM usuarios WHERE id=?", [id]);
+    await registrarHistorial(req, `Eliminó usuario "${u[0].usuario}"`);
+    res.json({ success: true, message: "Usuario eliminado correctamente" });
+  } catch (err) {
+    console.error("Error al eliminar usuario:", err);
+    res.status(500).json({ success: false, message: "Error al eliminar usuario" });
+  }
+});
+
+// ===================================================
+// 📊 DASHBOARD (con equipos_activos)
+// ===================================================
+router.get("/dashboard", async (req, res) => {
+  try {
+    // 🔹 Turnos activos
+    const [[turnosActivos]] = await connection
+      .promise()
+      .query("SELECT COUNT(*) AS activos FROM turnos WHERE estado IN ('enviado','llamado')");
+
+    // 🔹 Turnos creados hoy
+    const [[turnosHoy]] = await connection
+      .promise()
+      .query("SELECT COUNT(*) AS hoy FROM turnos WHERE DATE(fecha_hora)=CURDATE()");
+
+    // 🔹 Equipos activos
+    const [[equiposActivos]] = await connection
+      .promise()
+      .query("SELECT COUNT(*) AS activos FROM equipos_activos WHERE activo = 1");
+
+    // 🔹 Equipos inactivos
+    const [[equiposInactivos]] = await connection
+      .promise()
+      .query("SELECT COUNT(*) AS inactivos FROM equipos_activos WHERE activo = 0");
+
+    await registrarHistorial(req, "Consultó el panel del dashboard");
+
+    res.json({
+      turnos_activos: turnosActivos.activos,
+      turnos_hoy: turnosHoy.hoy,
+      equipos_activos: equiposActivos.activos,
+      equipos_inactivos: equiposInactivos.inactivos,
+    });
+  } catch (err) {
+    console.error("Error al obtener dashboard:", err);
+    res.status(500).json({ success: false, message: "Error al obtener dashboard" });
+  }
+});
+
+// ===================================================
+// 💻 LISTAR EQUIPOS ACTIVOS/INACTIVOS (tabla visual)
+// ===================================================
+router.get("/equipos", async (req, res) => {
+  try {
+    const [rows] = await connection.promise().query(`
+      SELECT 
+        id,
+        nombre_equipo,
+        modulo,
+        activo,
+        ultima_conexion
+      FROM equipos_activos
+      ORDER BY activo DESC, modulo ASC
+    `);
+
+    await registrarHistorial(req, "Consultó la lista de equipos activos/inactivos");
+    res.json(rows);
+  } catch (err) {
+    console.error("Error al obtener equipos:", err);
+    res.status(500).json({ success: false, message: "Error al obtener equipos" });
+  }
+});
+
+// ===================================================
+// 📁 GENERAR EXCEL DIRECTO (descarga directa)
+// ===================================================
+router.get("/generar-reporte", async (req, res) => {
+  const { tipo, inicio, fin } = req.query;
+
+  try {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet("Reporte");
+
+    if (tipo === "usuarios") {
+      const [rows] = await connection.promise().query(
+        `SELECT usuario, cargo, Firts_Log, COUNT(s.login_id) AS veces_logueado,
+                SEC_TO_TIME(SUM(TIMESTAMPDIFF(SECOND, s.inicio_sesion, s.fin_sesion))) AS tiempo_total
+         FROM usuarios u
+         LEFT JOIN sesiones s ON u.id = s.usuario_id
+         WHERE DATE(u.Firts_Log) BETWEEN ? AND ?
+         GROUP BY u.id
+         ORDER BY u.usuario ASC`,
+        [inicio, fin]
+      );
+
+      sheet.columns = [
+        { header: "Usuario", key: "usuario", width: 25 },
+        { header: "Cargo", key: "cargo", width: 20 },
+        { header: "Primera conexión", key: "Firts_Log", width: 25 },
+        { header: "Veces logueado", key: "veces_logueado", width: 18 },
+        { header: "Tiempo total", key: "tiempo_total", width: 20 },
+      ];
+
+      rows.forEach((r) => sheet.addRow(r));
+    } else if (tipo === "turnos") {
+      const [rows] = await connection.promise().query(
+        `SELECT id, nombre_cliente, estudio, recepcionista_id, modulo_estudio, fecha_hora
+         FROM turnos
+         WHERE DATE(fecha_hora) BETWEEN ? AND ?
+         ORDER BY fecha_hora ASC`,
+        [inicio, fin]
+      );
+
+      sheet.columns = [
+        { header: "ID", key: "id", width: 8 },
+        { header: "Nombre Cliente", key: "nombre_cliente", width: 25 },
+        { header: "Estudio", key: "estudio", width: 20 },
+        { header: "Recepcionista", key: "recepcionista_id", width: 15 },
+        { header: "Módulo", key: "modulo_estudio", width: 10 },
+        { header: "Fecha y Hora", key: "fecha_hora", width: 25 },
+      ];
+      rows.forEach((r) => sheet.addRow(r));
+    } else {
+      return res.status(400).json({ success: false, message: "Tipo inválido" });
+    }
+
+    const fileName = `reporte_${tipo}_${inicio}_${fin}.xlsx`;
+    const filePath = path.join(__dirname, "../tmp", fileName);
+
+    await workbook.xlsx.writeFile(filePath);
+
+    await registrarHistorial(req, `Generó reporte "${tipo}" (${inicio} - ${fin})`);
+
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    fs.createReadStream(filePath)
+      .pipe(res)
+      .on("finish", () => fs.unlink(filePath, () => {}));
+  } catch (err) {
+    console.error("Error al generar reporte:", err);
+    res.status(500).json({ success: false, message: "Error generando Excel" });
+  }
+});
+
+// ===================================================
+// 🕓 HISTORIAL
+// ===================================================
+router.get("/historial", async (req, res) => {
+  try {
+    const [rows] = await connection
+      .promise()
+      .query("SELECT * FROM historial_admin ORDER BY fecha DESC LIMIT 100");
+    res.json(rows);
+  } catch (err) {
+    console.error("Error al obtener historial:", err);
+    res.status(500).json({ success: false, message: "Error al obtener historial" });
+  }
+});
+
+module.exports = router;
+----------------------
+// backend/routes/authRoutes.js
+const express = require('express');
+const path = require('path');
+const router = express.Router();
+const connection = require('../config/db');
+
+/**
+ * Middleware de autenticación reutilizable
+ * - Permite rutas públicas: /index.html y /views/turnos.html
+ * - Si la petición es XHR/Fetch -> devuelve 401 JSON
+ * - Si es navegación normal -> redirige a login.html
+ */
+function isAuthenticated(req, res, next) {
+  // ✅ Rutas públicas sin autenticación
+  const publicPaths = ['/index.html', '/views/turnos.html'];
+
+  if (publicPaths.includes(req.path)) {
+    return next(); // permitir acceso libre
+  }
+
+  // Si el usuario está autenticado, continuar
+  if (req.session && req.session.user) return next();
+
+  // Si es una petición AJAX / Fetch
+  if (req.xhr || (req.headers.accept && req.headers.accept.indexOf('json') > -1)) {
+    return res.status(401).json({ success: false, message: 'No autenticado' });
+  }
+
+  // Navegación normal → redirigir a login
+  return res.redirect('/login.html');
+}
+
+// LOGIN
+router.post('/login', (req, res) => {
+  const { usuario, password } = req.body;
+
+  if (!usuario || !password) {
+    return res.status(400).json({ success: false, message: 'Faltan datos' });
+  }
+
+  const sql = 'SELECT * FROM usuarios WHERE usuario = ? AND password = ?';
+  connection.query(sql, [usuario, password], (err, results) => {
+    if (err) {
+      console.error('Error en acceso:', err);
+      return res.status(500).json({ success: false, message: 'Error en servidor' });
+    }
+
+    if (results.length === 0) {
+      return res.json({ success: false, message: 'Usuario o contraseña incorrectos' });
+    }
+
+    const user = results[0];
+
+    // ✅ Si es su primer login (Firts_Log es NULL)
+    if (user.Firts_Log === null) {
+      // Guardar sesión mínima para permitir el acceso a la página de cambio
+      req.session.user = { id: user.id, usuario: user.usuario };
+      req.session.allowedPaths = ['/views/cambiar-credenciales.html'];
+
+      console.log(`[AUTH] Primer login detectado para usuario: ${user.usuario}`);
+
+      return res.json({
+        success: true,
+        primerLogin: true,
+        userId: user.id,
+        redirectUrl: '/views/cambiar-credenciales.html'
+      });
+    }
+
+    // 🔹 Si no es su primer login, sigue el flujo normal
+    let redirectUrl = '/';
+
+    // Rutas según cargo
+    if (user.cargo === 'admin') redirectUrl = '/views/admin.html';
+
+    if (user.cargo === 'recep') {
+      if (user.modulo >= 1 && user.modulo <= 4) {
+        redirectUrl = `/views/recepcionista${user.modulo}.html`;
+      } else {
+        return res.json({ success: false, message: 'Módulo inválido para recepcionista' });
+      }
+    }
+
+    if (user.cargo === 'radiografia') redirectUrl = '/views/radiografia.html';
+    if (user.cargo === 'ecografia') {
+      if (user.modulo >= 1 && user.modulo <= 3) {
+        redirectUrl = `/views/ecografia${user.modulo}.html`;
+      } else {
+        return res.json({ success: false, message: 'Módulo inválido para ecografía' });
+      }
+    }
+    if (user.cargo === 'mamografia') redirectUrl = '/views/mamografia.html';
+    if (user.cargo === 'osteodensitrometria') redirectUrl = '/views/osteodensitometria.html';
+    if (user.cargo === 'regis') redirectUrl = '/index.html';
+
+    // Guardar sesión
+    req.session.user = {
+      id: user.id,
+      usuario: user.usuario,
+      cargo: user.cargo,
+      modulo: user.modulo
+    };
+
+    // Normalizar ruta
+    let normalized = redirectUrl || '/index.html';
+    if (!normalized.startsWith('/')) {
+      try {
+        const u = new URL(normalized, 'http://192.168.80.80:3000');
+        normalized = u.pathname;
+      } catch {
+        normalized = '/' + normalized;
+      }
+    }
+
+    // Definir rutas permitidas según cargo
+    let allowedPaths = [normalized];
+
+    switch (user.cargo) {
+      case 'admin':
+        allowedPaths = ['/views/admin.html', '/views/admin/settings.html'];
+        break;
+
+      case 'recep':
+        allowedPaths = [`/views/recepcionista${user.modulo}.html`];
+        break;
+
+      case 'regis':
+        allowedPaths = ['/index.html', '/views/turnos.html'];
+        break;
+
+      case 'ecografia':
+        if (user.modulo >= 1 && user.modulo <= 3) {
+          allowedPaths = [`/views/ecografia${user.modulo}.html`];
+        }
+        break;
+
+      case 'radiografia':
+        allowedPaths = ['/views/radiografia.html'];
+        break;
+
+      case 'mamografia':
+        allowedPaths = ['/views/mamografia.html'];
+        break;
+
+      case 'osteodensitrometria':
+        allowedPaths = ['/views/osteodensitometria.html'];
+        break;
+
+      default:
+        allowedPaths = [normalized];
+        break;
+    }
+
+    // Guardar en sesión
+    req.session.allowedPaths = allowedPaths;
+    req.session.lastAuth = Date.now();
+
+    const loginDate = new Date();
+    req.session.loginTime = loginDate.toLocaleString('es-CO', { timeZone: 'America/Bogota' });
+    req.session.loginISO = loginDate.toISOString().slice(0, 19).replace('T', ' '); // formato compatible MySQL
+    req.session.loginTimestamp = Date.now();
+    
+    console.log('[AUTH] Sesión creada:', {
+      user: req.session.user,
+      allowedPaths: req.session.allowedPaths,
+      lastAuth: req.session.lastAuth,
+      loginTime: req.session.loginTime
+    });
+
+    res.json({
+      success: true,
+      id: user.id,
+      usuario: user.usuario,
+      cargo: user.cargo,
+      modulo: user.modulo,
+      redirectUrl: normalized
+    });
+  });
+});
+
+
+//----------------------------------------
+
+// CAMBIO DE CREDENCIALES - Primer login
+router.post('/api/cambiar-credenciales', async (req, res) => {
+  console.log('📥 Datos recibidos en cambio de credenciales:', req.body);
+
+  const { id, nuevoUsuario, nuevaPassword } = req.body;
+
+  if (!id || !nuevoUsuario || !nuevaPassword) {
+    return res.status(400).json({ success: false, message: 'Faltan datos' });
+  }
+
+  // Validar usuario (máx 8 caracteres)
+  if (nuevoUsuario.length > 8) {
+    return res.status(400).json({
+      success: false,
+      message: 'El nombre de usuario no puede tener más de 8 caracteres.'
+    });
+  }
+
+  // Validar contraseña (6-10 caracteres, 1 mayúscula, 1 símbolo /%#@)
+  const passwordRegex = /^(?=.*[A-Z])(?=.*[\/%#@])[A-Za-z\d\/%#@]{6,10}$/;
+  if (!passwordRegex.test(nuevaPassword)) {
+    return res.status(400).json({
+      success: false,
+      message:
+        'La contraseña debe tener entre 6 y 10 caracteres, incluir una mayúscula y un carácter especial (/ % # @).'
+    });
+  }
+
+  try {
+    // Verificar que el usuario no exista ya
+    const [existe] = await connection.promise().query('SELECT id FROM usuarios WHERE usuario = ?', [nuevoUsuario]);
+    if (existe.length > 0) {
+      return res.status(400).json({ success: false, message: 'El nombre de usuario ya está en uso.' });
+    }
+
+    // Actualizar usuario, contraseña y guardar la fecha del primer login
+    await connection.promise().query(
+      'UPDATE usuarios SET usuario = ?, password = ?, Firts_Log = NOW() WHERE id = ?',
+      [nuevoUsuario, nuevaPassword, id]
+    );
+
+    res.json({ success: true, message: 'Credenciales actualizadas correctamente. Por favor, vuelve a iniciar sesión.' });
+  } catch (error) {
+    console.error('Error al cambiar credenciales:', error);
+    res.status(500).json({ success: false, message: 'Error en el servidor.' });
+  }
+});
+
+
+
+
+
+// LOGOUT
+router.post('/logout', async (req, res) => {
+  const sessionData = req.session
+    ? {
+        user: req.session.user,
+        loginTime: req.session.loginTime,
+        loginISO: req.session.loginISO, // ✅ guardado en login
+        loginTimestamp: req.session.loginTimestamp
+      }
+    : null;
+
+  if (sessionData && sessionData.user) {
+    const logoutDate = new Date();
+    const logoutTime = logoutDate.toLocaleString('es-CO', { timeZone: 'America/Bogota' });
+    const logoutISO = logoutDate.toISOString().slice(0, 19).replace('T', ' ');
+    const logoutTimestamp = logoutDate.getTime();
+
+    // Calcular duración
+    const durationMs = logoutTimestamp - (sessionData.loginTimestamp || logoutTimestamp);
+    const minutes = Math.floor(durationMs / 60000);
+    const seconds = Math.floor((durationMs % 60000) / 1000);
+
+    console.log('----------------------------------------------------');
+    console.log(`[LOGOUT] Usuario: ${sessionData.user.usuario}`);
+    console.log(`Hora de ingreso: ${sessionData.loginTime}`);
+    console.log(`Hora de salida:  ${logoutTime}`);
+    console.log(`Duración de la sesión: ${minutes} min ${seconds} s`);
+    console.log('----------------------------------------------------');
+
+    try {
+      // ✅ Guardamos usando los campos ISO (válidos para DATETIME)
+      await connection.promise().query(
+        `INSERT INTO logs_sesiones (usuario, hora_ingreso, hora_salida, duracion_segundos)
+         VALUES (?, ?, ?, ?)`,
+        [
+          sessionData.user.usuario,
+          sessionData.loginISO || new Date().toISOString().slice(0, 19).replace('T', ' '),
+          logoutISO,
+          Math.floor(durationMs / 1000)
+        ]
+      );
+      console.log('🟢 Registro de sesión guardado en logs_sesiones');
+    } catch (dbErr) {
+      console.error('❌ Error guardando log de sesión:', dbErr);
+    }
+  } else {
+    console.log('[LOGOUT] No había sesión activa al intentar cerrar sesión.');
+  }
+
+  req.session.destroy(err => {
+    if (err) {
+      console.error('Error al destruir sesión:', err);
+      return res.status(500).json({ success: false, message: 'Error al salir' });
+    }
+    if (res.clearCookie) res.clearCookie('connect.sid');
+    return res.redirect('/login.html');
+  });
+});
+
+
+module.exports = { router, isAuthenticated };
+---------------
+// backend/routes/equiposRoutes.js
+const express = require('express');
+const router = express.Router();
+const connection = require('../config/db'); // asegúrate de que apunta al archivo donde defines tu conexión MySQL
+
+// 🟢 Ruta para registrar o actualizar un equipo
+router.post('/registrar-equipo', (req, res) => {
+  const { mac_address, modulo, rol } = req.body;
+
+  // Validar datos
+  if (!mac_address || !modulo || !rol) {
+    return res.status(400).json({ error: 'Faltan datos para registrar el equipo' });
+  }
+
+  const query = `
+    INSERT INTO equipos_activos (mac_address, modulo, rol, activo)
+    VALUES (?, ?, ?, TRUE)
+    ON DUPLICATE KEY UPDATE activo = TRUE, ultima_conexion = NOW();
+  `;
+
+  connection.query(query, [mac_address, modulo, rol], (err) => {
+    if (err) {
+      console.error('❌ Error al registrar equipo:', err);
+      return res.status(500).json({ error: 'Error al registrar el equipo' });
+    }
+
+    console.log(`🟢 Equipo registrado/actualizado: ${mac_address} (${rol} - ${modulo})`);
+    res.json({ message: 'Equipo registrado/actualizado correctamente' });
+  });
+});
+
+module.exports = router;
+-------------------------
+const express = require('express');
+const path = require('path');
+const { isAuthenticated } = require('./authRoutes');
+const router = express.Router();
+const connection = require('../config/db');
+
+router.post('/solicitar-turno', (req, res) => {
+  const { nombre, cedula, estudio, financiamiento, preferencial } = req.body;
+
+  if (!nombre || !cedula || !estudio) {
+    return res.status(400).json({ error: 'Faltan datos en la solicitud' });
+  }
+
+  // 1️⃣ Obtener recepcionistas activos
+  const getActiveReceptionistsQuery = `
+    SELECT id, modulo 
+    FROM equipos_activos 
+    WHERE rol = 'recepcionista' AND activo = TRUE
+    ORDER BY id ASC;
+  `;
+
+  connection.query(getActiveReceptionistsQuery, (err, recepcionistas) => {
+    if (err) {
+      console.error('Error al obtener recepcionistas activos:', err);
+      return res.status(500).json({ error: 'Error al verificar recepcionistas activos' });
+    }
+
+    if (recepcionistas.length === 0) {
+      return res.status(400).json({ error: 'No hay recepcionistas activos disponibles' });
+    }
+
+    // 2️⃣ Obtener último recepcionista asignado
+    const getLastReceptionistQuery = `SELECT recepcionista_modulo FROM turnos ORDER BY id DESC LIMIT 1`;
+
+    connection.query(getLastReceptionistQuery, (err, results) => {
+      if (err) {
+        console.error('Error al obtener el último recepcionista:', err);
+        return res.status(500).json({ error: 'Error al obtener el recepcionista anterior' });
+      }
+
+      // Determinar el siguiente recepcionista en rotación solo entre los activos
+      let nuevoModuloRecepcion = recepcionistas[0].modulo;
+      if (results[0]) {
+        const ultimoModulo = results[0].recepcionista_modulo;
+        const index = recepcionistas.findIndex(r => r.modulo === ultimoModulo);
+        nuevoModuloRecepcion = recepcionistas[(index + 1) % recepcionistas.length].modulo;
+      }
+
+      // 3️⃣ Asignación del módulo de estudio
+      let nuevoModuloEstudio = 1;
+      if (estudio === 'Ecografía') {
+        const getLastECOQuery = `
+          SELECT modulo_estudio FROM turnos WHERE estudio = 'Ecografía' ORDER BY id DESC LIMIT 1
+        `;
+        connection.query(getLastECOQuery, (err, resultsECO) => {
+          if (err) {
+            console.error('Error al obtener el último módulo de Ecografía:', err);
+            return res.status(500).json({ error: 'Error al obtener el módulo anterior' });
+          }
+          const ultimoModulo = resultsECO[0] ? parseInt(resultsECO[0].modulo_estudio) : 0;
+          nuevoModuloEstudio = (ultimoModulo % 3) + 1;
+          insertarTurno();
+        });
+      } else {
+        insertarTurno();
+      }
+
+      // 4️⃣ Función para insertar turno
+      function insertarTurno() {
+        const insertQuery = `
+          INSERT INTO turnos 
+          (nombre_cliente, cedula_cliente, estudio, estado, tipo_financiamiento, preferencial, modulo_estudio, recepcionista_modulo)
+          VALUES (?, ?, ?, "pendiente", ?, ?, ?, ?)
+        `;
+        connection.query(
+          insertQuery,
+          [nombre, cedula, estudio, financiamiento, preferencial, nuevoModuloEstudio, nuevoModuloRecepcion],
+          (err) => {
+            if (err) {
+              console.error('Error al insertar el turno:', err);
+              return res.status(500).json({ error: 'Error al solicitar el turno' });
+            }
+
+            req.io.emit('nuevo-turno');
+            res.status(200).json({
+              message: 'Turno solicitado correctamente',
+              modulo_estudio: nuevoModuloEstudio,
+              recepcionista_modulo: nuevoModuloRecepcion,
+            });
+          }
+        );
+      }
+    });
+  });
+});
+
+
+router.put('/actualizar-datos-turno/:id', async (req, res) => {
+  const { id } = req.params;
+  const { nombre, cedula, estudio, financiamiento, preferencial, modulo_estudio, recepcionista_id } = req.body;
+
+  if (!nombre || !cedula || !estudio || !financiamiento || !preferencial|| !modulo_estudio || !recepcionista_id) {
+      return res.status(400).json({ error: 'Todos los campos son obligatorios' });
+  }
+
+  const query = `
+      UPDATE turnos 
+      SET nombre_cliente = ?, 
+          cedula_cliente = ?, 
+          estudio = ?, 
+          tipo_financiamiento = ?, 
+          preferencial = ?,
+          modulo_estudio = ?, 
+          recepcionista_id = ? 
+      WHERE id = ?`;
+
+  connection.query(query, [nombre, cedula, estudio, financiamiento, preferencial,modulo_estudio,recepcionista_id,  id], (err, result) => {
+      if (err) {
+          console.error('Error al actualizar turno:', err);
+          return res.status(500).json({ error: 'Error interno del servidor' });
+      }
+      if (result.affectedRows === 0) {
+          return res.status(404).json({ error: 'El turno no fue encontrado' });
+      }
+      res.json({ message: 'Turno actualizado correctamente' });
+  });
+});
+
+
+
+// Ruta para eliminar un turno (para los recepcionistas)
+router.delete('/eliminar-turno/:id', (req, res) => {
+  const turnoId = req.params.id;
+  const query = 'DELETE FROM turnos WHERE id = ?';
+
+  connection.query(query, [turnoId], (err, result) => {
+    if (err) {
+      console.error('Error al eliminar el turno:', err);
+      return res.status(500).json({ error: 'Error al eliminar el turno' });
+    }
+    res.status(200).json({ message: 'Turno eliminado correctamente' });
+  });
+});
+
+//Ruta para gestion del turno, enviarlo a la siguiente etapa - Enviar turno
+router.put('/actualizar-estado-turno/:id', (req, res) => {
+  const { id } = req.params;
+  const { estado, recepcionista_id, modulo_estudio } = req.body;
+
+  const query = `
+    UPDATE turnos 
+    SET estado = ?, recepcionista_id = ?, modulo_estudio = ?
+    WHERE id = ?`;
+
+  connection.query(query, [estado, recepcionista_id, modulo_estudio, id], (err, result) => {
+    if (err) {
+      console.error('Error al actualizar el turno:', err);
+      return res.status(500).json({ error: 'Error al actualizar el turno' });
+    }
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ error: 'Turno no encontrado' });
+    }
+    res.json({ message: 'Turno actualizado correctamente' });
+  });
+});
+
+// Ruta para enviar un turno a los últimos cuatro
+router.put('/enviar-turno/:id', (req, res) => {
+  const { id } = req.params;
+  const { modulo_estudio } = req.body; // Ejemplo: "Radiografía #1"
+
+  const query = `
+    UPDATE turnos 
+    SET estado = 'enviado', modulo_estudio = ?
+    WHERE id = ?`;
+
+  connection.query(query, [modulo_estudio, id], (err, result) => {
+    if (err) {
+      console.error('Error al actualizar el turno:', err);
+      return res.status(500).json({ error: 'Error al enviar el turno' });
+    }
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ error: 'Turno no encontrado' });
+    }
+    res.json({ message: 'Turno enviado correctamente' });
+  });
+});
+
+// Ruta para obtener los últimos cuatro turnos por módulo
+router.get('/ultimos-cuatro/:modulo_estudio', (req, res) => {
+  const { modulo_estudio } = req.params;
+
+  const query = `
+    SELECT * FROM turnos
+    WHERE modulo_estudio = ? AND estado = 'confirmado'
+    ORDER BY actualizado_en DESC
+    LIMIT 4`;
+
+  connection.query(query, [modulo_estudio], (err, results) => {
+    if (err) {
+      console.error('Error al obtener los últimos cuatro turnos:', err);
+      return res.status(500).json({ error: 'Error al obtener los turnos' });
+    }
+    res.json(results);
+  });
+});
+
+// Ruta para eliminar turnos más antiguos si exceden los cuatro
+router.delete('/eliminar-turnos-viejos/:modulo_estudio', (req, res) => {
+  const { modulo_estudio } = req.params;
+
+  const query = `
+    DELETE FROM turnos 
+    WHERE id NOT IN (
+      SELECT id 
+      FROM (
+        SELECT id
+        FROM turnos
+        WHERE modulo_estudio = ? AND estado = 'enviado'
+        ORDER BY actualizado_en ASC
+        LIMIT 4
+      ) AS subquery
+    ) AND modulo_estudio = ? AND estado = 'enviado'`;
+
+  connection.query(query, [modulo_estudio, modulo_estudio], (err, result) => {
+    if (err) {
+      console.error('Error al eliminar turnos viejos:', err);
+      return res.status(500).json({ error: 'Error al eliminar turnos viejos' });
+    }
+    res.json({ message: 'Turnos antiguos eliminados correctamente' });
+  });
+});
+
+
+//Ruta para mostrar los ultimos cuatro turnos de cada estudio
+router.get('/ultimos-turnos', (req, res) => {
+  const query = `
+    SELECT * FROM turnos 
+    WHERE estado IN ('pendiente', 'en_estudio')
+    ORDER BY fecha_hora DESC
+    LIMIT 4`;
+
+  connection.query(query, (err, results) => {
+    if (err) {
+      console.error('Error al obtener los turnos:', err);
+      return res.status(500).json({ error: 'Error al obtener los turnos' });
+    }
+    res.json(results);
+  });
+});
+
+//Ruta para llamar un turno desde el estudio(Nodificar)
+router.put('/llamar-turno-estudio/:id', (req, res) => {
+  const { id } = req.params;
+  const { modulo_estudio } = req.body;
+
+  const query = `
+    UPDATE turnos 
+    SET estado = 'en_estudio', modulo_estudio = ?
+    WHERE id = ?`;
+
+  connection.query(query, [modulo_estudio, id], (err, result) => {
+    if (err) {
+      console.error('Error al llamar el turno:', err);
+      return res.status(500).json({ error: 'Error al llamar el turno' });
+    }
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ error: 'Turno no encontrado' });
+    }
+    res.json({ message: 'Turno llamado correctamente' });
+  });
+});
+
+router.put('/llamar-turno/:id', async (req, res) => {
+  const { id } = req.params;
+  const { modulo_estudio } = req.body;
+
+  try {
+    await connection.promise().query('UPDATE turnos SET estado = "recepcion" WHERE id = ?', [id]);
+
+    // Emitir a todos los clientes que se ha llamado un nuevo turno
+    req.io.emit('turno-llamado', { id, modulo_estudio });
+
+    res.json({ message: 'Turno llamado correctamente' });
+  } catch (error) {
+    console.error('Error al llamar turno:', error);
+    res.status(500).json({ error: 'Error interno del servidor' });
+  }
+});
+
+
+// Ruta para obtener solo los turnos pendientes y recepcion
+router.get('/turnos-pendientes', async (req, res) => {
+  try {
+      const [rows] = await connection.promise().query("SELECT * FROM turnos WHERE estado IN ('pendiente', 'recepcion') ORDER BY fecha_hora DESC");
+      res.json(rows);
+  } catch (error) {
+      console.error('Error al obtener turnos pendientes:', error);
+      res.status(500).json({ error: 'Error interno del servidor' });
+  }
+});
+
+// Ruta para obtener solo los turnos llamados (para "turnos.html")
+router.get('/turnos-llamados', async (req, res) => {
+  try {
+      const [turnos] = await connection.promise().query('SELECT * FROM turnos WHERE estado = "recepcion" OR estado = "Llamado" ');
+      res.json(turnos);
+  } catch (error) {
+      console.error('Error al obtener turnos llamados:', error);
+      res.status(500).json({ error: 'Error interno del servidor' });
+  }
+});
+
+router.put('/turnos/enviar-al-estudio/:id', async (req, res) => {
+  const { id } = req.params;
+
+  try {
+    // Obtener el tipo de estudio y el módulo de estudio actual
+    const [turno] = await connection.promise().query(
+      'SELECT estudio, modulo_estudio FROM turnos WHERE id = ?',
+      [id]
+    );
+
+    if (turno.length === 0) {
+      return res.status(404).json({ success: false, message: "Turno no encontrado." });
+    }
+
+    let moduloEstudio = turno[0].modulo_estudio; // Mantener el valor actual por defecto
+
+    // Asignar módulo de estudio según el tipo de estudio
+    if (["Radiografía", "Mamografía", "Osteodensitometría"].includes(turno[0].estudio)) {
+      moduloEstudio = 1;
+    } else if (turno[0].estudio === "Ecografía") {
+      moduloEstudio = Math.floor(Math.random() * 3) + 1; // Genera 1, 2 o 3
+    }
+
+    // Actualizar el estado y el módulo de estudio
+    const [results] = await connection.promise().query(
+      'UPDATE turnos SET estado = "enviado", modulo_estudio = ? WHERE id = ?',
+      [moduloEstudio, id]
+    );
+
+    res.json({ success: true, message: "Turno enviado al estudio" });
+  } catch (error) {
+    console.error("Error al actualizar el turno:", error);
+    res.status(500).json({ success: false, message: "Error en el servidor." });
+  }
+});
+//
+//Llamar turno estudio
+router.put('/turnos/llamar/:id', async (req, res) => {
+  const { id } = req.params;
+  const { recepcionista_id } = req.body;
+
+  if (!recepcionista_id) {
+    return res.status(400).json({ success: false, message: "Falta recepcionista_id" });
+  }
+
+  try {
+    // Verificar el estado actual del turno
+    const [turnos] = await connection.promise().query(
+      'SELECT estado, recepcionista_id FROM turnos WHERE id = ?',
+      [id]
+    );
+
+    if (turnos.length === 0) {
+      return res.status(404).json({ success: false, message: "Turno no encontrado" });
+    }
+
+    const turno = turnos[0];
+
+    // Si ya fue llamado por otro recepcionista, impedir duplicar
+    if (turno.estado === 'recepcion' && turno.recepcionista_id !== recepcionista_id) {
+      return res.status(409).json({
+        success: false,
+        message: "❌ Este turno ya fue llamado por otro recepcionista",
+      });
+    }
+
+    // ✅ Actualizamos estado y asignamos recepcionista que lo llamó
+    await connection.promise().query(
+      'UPDATE turnos SET estado = "recepcion", recepcionista_id = ? WHERE id = ?',
+      [recepcionista_id, id]
+    );
+
+    // Emitimos evento global para refrescar las pantallas
+    req.io.emit('turno-llamado', { id, recepcionista_id });
+
+    res.json({ success: true, message: "Turno llamado correctamente" });
+  } catch (error) {
+    console.error("Error al llamar turno:", error);
+    res.status(500).json({ success: false, message: "Error en el servidor" });
+  }
+});
+
+//Eliminar
+router.delete('/turnos/eliminar/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    await connection.promise().query('DELETE FROM turnos WHERE id = ?', [id]);
+    res.json({ success: true, message: "Turno eliminado." });
+  } catch (error) {
+    console.error("Error al eliminar el turno:", error);
+    res.status(500).json({ success: false, message: "Error en el servidor." });
+  }
+});
+//Cerrar
+router.put('/turnos/cerrar/:id', async (req, res) => {
+  const { id } = req.params;
+  try {
+    await connection.promise().query('UPDATE turnos SET estado = "completado" WHERE id = ?', [id]);
+    res.json({ success: true, message: "Turno cerrado." });
+  } catch (error) {
+    console.error("Error al cerrar el turno:", error);
+    res.status(500).json({ success: false, message: "Error en el servidor." });
+  }
+});
+
+let recepcionistaActual = 1; // Variable para asignación rotativa
+
+router.get('/turnos-recepcion/:recepcionista', (req, res) => {
+  const { recepcionista } = req.params;
+
+  const query = `
+    SELECT * FROM turnos
+    WHERE recepcionista_id = ? AND estado IN ('pendiente', 'recepcion')`;
+
+  connection.query(query, [recepcionista], (err, results) => {
+    if (err) {
+      console.error('Error al obtener los turnos del recepcionista:', err);
+      return res.status(500).json({ error: 'Error al obtener los turnos del recepcionista' });
+    }
+    res.json(results);
+  });
+});
+
+
+//---------------------------Turnos por Estudio---------------------
+//Ecografía 
+router.get('/turnos-pendientes/ecografia/:modulo_estudio', (req, res) => {
+  const { modulo_estudio } = req.params;
+  const query = `
+    SELECT * FROM turnos
+    WHERE estudio = "Ecografía"
+    AND modulo_estudio = ?
+    AND estado IN ('enviado','Llamado')
+    ORDER BY id DESC`;
+
+  connection.query(query, [modulo_estudio], (err, results) => {
+      if (err) {
+          console.error('Error al obtener los turnos de Ecografía:', err);
+          return res.status(500).json({ error: 'Error al obtener los turnos de Ecografía' });
+      }
+      res.json(results);
+  });
+});
+
+router.get('/turnos-pend/ecografia', (req, res) => {
+  const { modulo_estudio } = req.params;
+
+  const query = `
+    SELECT * FROM turnos
+    WHERE estudio = "Ecografía"
+    AND estado IN ('enviado','Llamado')
+    ORDER BY id DESC`;
+
+  connection.query(query, [modulo_estudio], (err, results) => {
+      if (err) {
+          console.error('Error al obtener los turnos de Ecografía:', err);
+          return res.status(500).json({ error: 'Error al obtener los turnos de Ecografía' });
+      }
+      res.json(results);
+  });
+});
+
+//Mamografía
+router.get('/turnos-pendientes/mamografia', async (req, res) => {
+  try {
+    const [rows] = await connection.promise().query('SELECT * FROM turnos WHERE estudio = "Mamografía" AND estado IN ( "enviado","Llamado") ORDER BY id DESC');
+    res.json(rows);
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Error al cargar los turnos de Mamografía." });
+  }
+});
+
+//Radiografía
+router.get('/turnos-pendientes/radiografia', async (req, res) => {
+  try {
+    const [rows] = await connection.promise().query('SELECT * FROM turnos WHERE estudio = "Radiografía" AND estado IN ( "enviado","Llamado") ORDER BY id DESC');
+    res.json(rows);
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Error al cargar los turnos de Radiografía." });
+  }
+});
+
+//Osteodensitometría
+router.get('/turnos-pendientes/osteodensitometria', async (req, res) => {
+  try {
+    const [rows] = await connection.promise().query('SELECT * FROM turnos WHERE estudio = "Osteodensitometría" AND estado IN ( "enviado","Llamado") ORDER BY id DESC');
+    res.json(rows);
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Error al cargar los turnos de Osteodensitometría." });
+  }
+});
+
+
+module.exports = router;
+------------------------
+// backend/routes/viewsRoutes.js
+const express = require('express');
+const path = require('path');
+const { isAuthenticated } = require('./authRoutes'); // middleware de auth
+
+const viewsRouter = express.Router();
+
+// Ruta base al frontend (subimos dos niveles desde backend/routes -> project root -> frontend)
+const FRONTEND_PATH = path.join(__dirname, '..', '..', 'frontend');
+
+// Archivos estáticos para frontend (CSS/JS/assets)
+// NOTA: si ya sirves estos assets desde app.js puedes eliminar estas líneas.
+// Las dejo por compatibilidad.
+viewsRouter.use("/css", express.static(path.join(FRONTEND_PATH, "css")));
+viewsRouter.use("/js", express.static(path.join(FRONTEND_PATH, "js")));
+viewsRouter.use("/assets", express.static(path.join(FRONTEND_PATH, "assets")));
+viewsRouter.use("/images", express.static(path.join(FRONTEND_PATH, "images"))); // opcional
+
+// Rutas públicas
+viewsRouter.get("/index.html", (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "index.html"));
+});
+
+viewsRouter.get("/views/turnos.html", (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "views", "turnos.html"));
+});
+
+viewsRouter.get("/login.html", (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "login.html"));
+});
+
+// Rutas privadas (protegidas con isAuthenticated)
+viewsRouter.get("/views/admin.html", isAuthenticated, (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "views", "admin.html"));
+});
+
+viewsRouter.get("/views/ViewPenditenes.html", isAuthenticated, (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "views", "ViewPenditenes.html"));
+});
+
+viewsRouter.get("/views/radiografia.html", isAuthenticated, (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "views", "radiografia.html"));
+});
+
+viewsRouter.get("/views/mamografia.html", isAuthenticated, (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "views", "mamografia.html"));
+});
+
+viewsRouter.get("/views/ecografia1.html", isAuthenticated, (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "views", "ecografia1.html"));
+});
+
+viewsRouter.get("/views/ecografia2.html", isAuthenticated, (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "views", "ecografia2.html"));
+});
+
+viewsRouter.get("/views/ecografia3.html", isAuthenticated, (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "views", "ecografia3.html"));
+});
+
+viewsRouter.get("/views/osteodensitometria.html", isAuthenticated, (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "views", "osteodensitometria.html"));
+});
+
+viewsRouter.get("/views/recepcionista1.html", isAuthenticated, (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "views", "recepcionista1.html"));
+});
+
+viewsRouter.get("/views/recepcionista2.html", isAuthenticated, (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "views", "recepcionista2.html"));
+});
+
+viewsRouter.get("/views/recepcionista3.html", isAuthenticated, (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "views", "recepcionista3.html"));
+});
+
+viewsRouter.get("/views/recepcionista4.html", isAuthenticated, (req, res) => {
+  res.sendFile(path.join(FRONTEND_PATH, "views", "recepcionista4.html"));
+});
+
+// ✅ Proteger la vista de cambio de credenciales
+viewsRouter.get("/views/cambiar-credenciales.html", (req, res) => {
+  if (!req.session || !req.session.user || !req.session.allowedPaths?.includes("/views/cambiar-credenciales.html")) {
+    // No tiene permiso (intenta acceder directo)
+    return res.redirect("/login.html");
+  }
+  const FRONTEND_PATH = path.join(__dirname, '..', '..', 'frontend');
+  res.sendFile(path.join(FRONTEND_PATH, "views", "cambiar-credenciales.html"));
+});
+
+
+
+// exportar router
+module.exports = viewsRouter;
+-----------------
+// backend/app.js
+const express = require('express');
+const cors = require('cors');
+const path = require('path');
+const session = require('./config/session');
+
+const authRoutes = require('./routes/authRoutes').router;
+const viewsRoutes = require('./routes/viewsRoutes');
+const turnosRoutes = require('./routes/turnosRoutes');
+const adminRoutes = require("./routes/adminRoutes");
+const strictAccess = require('./middleware/strictAccess');
+
+// 🟢 Nueva importación para registrar equipos
+const equiposRoutes = require('./routes/equiposRoutes');
+
+// 🟢 Importa las funciones que leen el archivo de configuración y registran el equipo
+const { cargarConfiguracion, registrarEquipo } = require('./config/readConfig');
+
+const app = express();
+
+// -------------------- Seguridad CSP --------------------
+app.use((req, res, next) => {
+  const directives = [
+    "default-src 'self'",
+    "connect-src 'self' http://192.168.80.80:3000 ws://192.168.80.80:3000",
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "object-src 'none'",
+    "frame-ancestors 'none'"
+  ].join("; ");
+  res.setHeader("Content-Security-Policy", directives);
+  next();
+});
+// --------------------------------------------------------
+
+// Middleware para que Socket.IO esté disponible en req.io
+app.use((req, res, next) => {
+  req.io = req.app.get('io');
+  next();
+});
+
+// Parsers y CORS
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(cors({ origin: true, credentials: true }));
+
+// Sesiones (debe ir antes que las rutas)
+app.use(session);
+
+// Middleware de control de acceso
+app.use(strictAccess());
+
+// -------------------- Archivos estáticos --------------------
+app.use("/public", express.static(path.join(__dirname, "public")));
+app.use("/assets", express.static(path.join(__dirname, "public/assets")));
+app.use("/css", express.static(path.join(__dirname, "public/css")));
+app.use("/js", express.static(path.join(__dirname, "public/js")));
+app.use("/images", express.static(path.join(__dirname, "public/images")));
+// ------------------------------------------------------------
+
+// -------------------- Rutas del backend --------------------
+app.use("/", authRoutes);
+app.use("/", viewsRoutes);
+app.use("/api", turnosRoutes);
+app.use("/api", adminRoutes);
+
+// 🟢 Nueva ruta para registrar equipos
+app.use("/api", equiposRoutes);
+// ------------------------------------------------------------
+
+// -------------------- Rutas de vistas --------------------
+app.get("/turnos", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "turnos.html"));
+});
+
+app.get("/", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "index.html"));
+});
+
+app.get("/index", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "index.html"));
+});
+
+app.get("/.well-known/appspecific/com.chrome.devtools.json", (req, res) => {
+  res.json({ status: "ok" });
+});
+
+app.get("*", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "index.html"));
+});
+// ------------------------------------------------------------
+
+// 🟢 Cargar configuración y registrar el equipo activo al iniciar el backend
+(async () => {
+  try {
+    const config = cargarConfiguracion(); // Lee el archivo turnero_config.json
+    if (config) {
+      await registrarEquipo(config); // Registra o actualiza el equipo en la tabla equipos_activos
+      console.log(`🟢 Configuración cargada: ${config.rol.toUpperCase()} (${config.modulo})`);
+    } else {
+      console.warn("⚠️ No se encontró 'turnero_config.json' o no tiene datos válidos.");
+    }
+  } catch (error) {
+    console.error("❌ Error cargando la configuración del equipo:", error);
+  }
+})();
+// ------------------------------------------------------------
+
+module.exports = app;
+-------------
+// backend/server.js
+const http = require('http');
+const { Server } = require('socket.io');
+const app = require('./app');
+const { cargarConfiguracion, registrarEquipo } = require('./config/readConfig');
+
+// Crear servidor HTTP
+const server = http.createServer(app);
+
+// Crear instancia de Socket.IO
+const io = new Server(server, {
+  cors: {
+    origin: "*",
+    methods: ["GET", "POST"]
+  }
+});
+
+// Hacer disponible io dentro de app
+app.set('io', io);
+
+// -------------------- WebSocket --------------------
+io.on('connection', (socket) => {
+  console.log('🔌 Cliente conectado por WebSocket');
+  socket.on('disconnect', () => console.log('❌ Cliente desconectado'));
+});
+// ----------------------------------------------------
+
+// -------------------- Iniciar servidor --------------------
+server.listen(3000, async () => {
+  console.log("🚀 Servidor corriendo en: http://localhost:3000");
+  console.log("🌐 Página pública (turnos): http://localhost:3000/turnos");
+
+  try {
+    // 🟢 Cargar configuración local
+    const config = cargarConfiguracion();
+    if (config) {
+      console.log(`🖥️ Equipo activo: ${config.rol.toUpperCase()} (${config.modulo.toUpperCase()})`);
+      console.log(`💻 MAC registrada: ${config.mac_address}`);
+
+      // 🟢 Registrar en base de datos
+      await registrarEquipo(config);
+    } else {
+      console.warn("⚠️ No se detectó configuración (turnero_config.json).");
+    }
+  } catch (error) {
+    console.error("❌ Error durante la carga o registro del equipo:", error);
+  }
+});
+-----------------------------

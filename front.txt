@@ -1,0 +1,3792 @@
+import 'package:flutter/material.dart';
+import 'package:dio/dio.dart';
+import 'package:intl/intl.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'dart:convert';
+
+
+class AdminPage extends StatefulWidget {
+  const AdminPage({super.key});
+
+  @override
+  State<AdminPage> createState() => _AdminPageState();
+}
+
+class _AdminPageState extends State<AdminPage> {
+  int _selectedIndex = 0;
+  final Dio dio = Dio(BaseOptions(baseUrl: 'http://192.168.80.80:3000/api'));
+
+  // ---------------- Dashboard data ----------------
+  int _turnosActivos = 0;
+  int _turnosHoy = 0;
+  int _usuariosConectados = 0;
+  int _equiposActivos = 0;
+  int _equiposInactivos = 0;
+  bool _loadingDashboard = false;
+
+
+  // Usuarios (crear)
+  final _formUsuarioKey = GlobalKey<FormState>();
+  final TextEditingController _nuevoNombreCtrl = TextEditingController();
+  final TextEditingController _nuevoUsuarioCtrl = TextEditingController();
+  final TextEditingController _nuevoPassCtrl = TextEditingController();
+  String _nuevoModulo = '1';
+  String _nuevoEstudio = 'Radiografía';
+  bool _creatingUser = false;
+
+  // Reportes
+  String _reporteTipo = 'usuarios'; // 'usuarios' o 'turnos'
+  DateTime? _fechaInicio;
+  DateTime? _fechaFin;
+  bool _generandoReporte = false;
+
+  // Historial
+  List<Map<String, dynamic>> _historial = [];
+  bool _loadingHistorial = false;
+
+  final List<String> _sections = [
+    "Dashboard",
+    "Usuarios",
+    "Reportes",
+    "Historial",
+    "Configuración"
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadDashboard();
+    _loadHistorial();
+    _loadEquipos();
+  }
+// ---------------- Dashboard ----------------
+Future<void> _loadDashboard() async {
+  setState(() => _loadingDashboard = true);
+  try {
+    final res = await dio.get('/adminRoutes/dashboard');
+    final data = jsonDecode(res.data is String ? res.data : jsonEncode(res.data));
+
+    setState(() {
+      _turnosActivos = (data['turnos_activos'] ?? 0) as int;
+      _turnosHoy = (data['turnos_hoy'] ?? 0) as int;
+      _equiposActivos = (data['equipos_activos'] ?? 0) as int;
+      _equiposInactivos = (data['equipos_inactivos'] ?? 0) as int;
+    });
+  } catch (e) {
+    debugPrint('Error cargando dashboard: $e');
+  } finally {
+    setState(() => _loadingDashboard = false);
+  }
+}
+
+
+
+  // Equipos activos/inactivos
+  List<Map<String, dynamic>> _equipos = [];
+  bool _loadingEquipos = false;
+
+  Future<void> _loadEquipos() async {
+  setState(() => _loadingEquipos = true);
+  try {
+    // GET /admin/equipos  -> devuelve [{mac_address, modulo, rol, activo, ultima_conexion}, ...]
+    final res = await dio.get('/admin/equipos');
+    setState(() {
+      _equipos = List<Map<String, dynamic>>.from(res.data ?? []);
+    });
+  } catch (e) {
+    debugPrint('Error cargando equipos: $e');
+  } finally {
+    setState(() => _loadingEquipos = false);
+  }
+}
+
+
+
+  // ---------------- Usuarios (crear) ----------------
+  String? _validarPassword(String? v) {
+  if (v == null || v.isEmpty) return 'Ingrese una contraseña';
+  if (v.length < 6) return 'Mínimo 6 caracteres';
+
+  final hasUpper = RegExp(r'[A-Z]').hasMatch(v);
+  final hasDigit = RegExp(r'\d').hasMatch(v);
+
+  if (!hasUpper) return 'Debe contener al menos una letra mayúscula';
+  if (!hasDigit) return 'Debe contener al menos un número';
+  return null;
+}
+
+
+  Future<void> _crearUsuario() async {
+    if (!_formUsuarioKey.currentState!.validate()) return;
+    setState(() => _creatingUser = true);
+    try {
+      final payload = {
+        "nombre": _nuevoNombreCtrl.text.trim(),
+        "usuario": _nuevoUsuarioCtrl.text.trim(),
+        "password": _nuevoPassCtrl.text,
+        "modulo": int.parse(_nuevoModulo),
+        "estudio": _nuevoEstudio
+      };
+      // POST /admin/crear-usuario  -> { success: true, userId: 12 }
+      final res = await dio.post('/admin/crear-usuario', data: payload);
+
+      if (res.statusCode == 200 && (res.data['success'] == true)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Usuario creado correctamente')));
+        // reset form
+        _nuevoNombreCtrl.clear();
+        _nuevoUsuarioCtrl.clear();
+        _nuevoPassCtrl.clear();
+      } else {
+        final msg = res.data['message'] ?? 'Error al crear usuario';
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+      }
+    } catch (e) {
+      debugPrint('Error crear usuario: $e');
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error al crear usuario: $e')));
+    } finally {
+      setState(() => _creatingUser = false);
+    }
+  }
+
+  // ---------------- Reportes ----------------
+  Future<void> _pickFechaInicio() async {
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _fechaInicio ?? now,
+      firstDate: DateTime(now.year - 5),
+      lastDate: DateTime(now.year + 1),
+    );
+    if (picked != null) setState(() => _fechaInicio = picked);
+  }
+
+  Future<void> _pickFechaFin() async {
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _fechaFin ?? now,
+      firstDate: DateTime(now.year - 5),
+      lastDate: DateTime(now.year + 1),
+    );
+    if (picked != null) setState(() => _fechaFin = picked);
+  }
+
+  Future<void> _generarReporte() async {
+    if (_fechaInicio == null || _fechaFin == null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Seleccione rango de fechas')));
+      return;
+    }
+    if (_fechaFin!.isBefore(_fechaInicio!)) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Fecha fin debe ser >= fecha inicio')));
+      return;
+    }
+
+    setState(() => _generandoReporte = true);
+
+    try {
+      // Petición al backend para generar el excel.
+      // Endpoint sugerido:
+      // GET /admin/generar-reporte?tipo=usuarios|turnos&inicio=YYYY-MM-DD&fin=YYYY-MM-DD
+      // Debe devolver { success: true, downloadUrl: "http://..." }
+      final df = DateFormat('yyyy-MM-dd');
+      final q = {
+        'tipo': _reporteTipo,
+        'inicio': df.format(_fechaInicio!),
+        'fin': df.format(_fechaFin!)
+      };
+
+      final res = await dio.get('/admin/generar-reporte', queryParameters: q);
+
+      if (res.statusCode == 200 && res.data['success'] == true && res.data['downloadUrl'] != null) {
+        final String url = res.data['downloadUrl'];
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('Reporte generado. Abriendo descarga...')));
+        // Abrir en navegador (o descargar)
+        if (await canLaunchUrl(Uri.parse(url))) {
+          await launchUrl(Uri.parse(url));
+        } else {
+          // si no se puede abrir, mostrar url al usuario
+          showDialog(context: context, builder: (_) {
+            return AlertDialog(
+              title: const Text('Descarga'),
+              content: SelectableText(url),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cerrar'))
+              ],
+            );
+          });
+        }
+      } else {
+        final msg = res.data['message'] ?? 'Error generando reporte';
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+      }
+    } catch (e) {
+      debugPrint('Error generar reporte: $e');
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Error generando reporte: $e')));
+    } finally {
+      setState(() => _generandoReporte = false);
+    }
+  }
+
+  // ---------------- Historial ----------------
+  Future<void> _loadHistorial() async {
+    setState(() => _loadingHistorial = true);
+    try {
+      // GET /admin/historial -> [ {id, usuario, accion, fecha, detalle}, ... ]
+      final res = await dio.get('/admin/historial');
+      setState(() {
+        _historial = List<Map<String, dynamic>>.from(res.data ?? []);
+      });
+    } catch (e) {
+      debugPrint('Error historial: $e');
+    } finally {
+      setState(() => _loadingHistorial = false);
+    }
+  }
+
+  // ---------------- UI ----------------
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Row(
+        children: [
+          // SIDEBAR
+          Container(
+            width: 220,
+            color: const Color(0xFF2f3640),
+            padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Padding(
+                  padding: EdgeInsets.only(bottom: 20, left: 10),
+                  child: Text(
+                    "Administración",
+                    style: TextStyle(
+                        fontSize: 20, color: Color(0xFF00a8ff), fontWeight: FontWeight.bold),
+                  ),
+                ),
+                for (int i = 0; i < _sections.length; i++)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6.0),
+                    child: ListTile(
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8)),
+                      tileColor: _selectedIndex == i
+                          ? const Color(0xFF40739e)
+                          : const Color(0xFF353b48),
+                      title: Text(
+                        _sections[i],
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                      onTap: () {
+                        setState(() => _selectedIndex = i);
+                        if (i == 0) _loadDashboard();
+                        if (i == 3) _loadHistorial();
+                      },
+                    ),
+                  ),
+                const Spacer(),
+                ListTile(
+                  tileColor: const Color(0xFF353b48),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8)),
+                  title: const Text("🚪 Cerrar Sesión",
+                      style: TextStyle(color: Colors.white)),
+                  onTap: () {
+                    Navigator.pushReplacementNamed(context, '/');
+                  },
+                ),
+              ],
+            ),
+          ),
+
+          // CONTENIDO
+          Expanded(
+            child: Container(
+              color: const Color(0xFFF5F6FA),
+              padding: const EdgeInsets.all(24),
+              child: IndexedStack(
+                index: _selectedIndex,
+                children: [
+                  _buildDashboard(),
+                  _buildUsuarios(),
+                  _buildReportes(),
+                  _buildHistorial(),
+                  _buildConfiguracion(),
+                ],
+              ),
+            ),
+          )
+        ],
+      ),
+    );
+  }
+
+  // ---------------- Widgets por sección ----------------
+  Widget _buildDashboard() {
+  return SingleChildScrollView(
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text("🏠 Dashboard General",
+            style: TextStyle(fontSize: 22, color: Color(0xFF273c75))),
+        const SizedBox(height: 12),
+        _loadingDashboard
+            ? const Center(child: CircularProgressIndicator())
+            : Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                children: [
+                  _cardDashboard('Turnos activos', '$_turnosActivos'),
+                  _cardDashboard('Turnos hoy', '$_turnosHoy'),
+                  _cardDashboard('Equipos activos', '$_usuariosConectados'),
+                  _cardDashboard('Equipos inactivos', '$_equiposInactivos'),
+                ],
+              ),
+        const SizedBox(height: 20),
+        ElevatedButton.icon(
+          onPressed: () {
+            _loadDashboard();
+            _loadEquipos();
+          },
+          icon: const Icon(Icons.refresh),
+          label: const Text('Actualizar datos'),
+        ),
+        const SizedBox(height: 20),
+
+        // 🔹 Tabla de equipos activos/inactivos
+        const Text(
+          "📡 Equipos conectados e inactivos",
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 10),
+        _loadingEquipos
+            ? const Center(child: CircularProgressIndicator())
+            : _equipos.isEmpty
+                ? const Text('No hay equipos registrados.')
+                : SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: DataTable(
+                      columns: const [
+                        DataColumn(label: Text('MAC Address')),
+                        DataColumn(label: Text('Módulo')),
+                        DataColumn(label: Text('Rol')),
+                        DataColumn(label: Text('Estado')),
+                        DataColumn(label: Text('Última conexión')),
+                      ],
+                      rows: _equipos.map((e) {
+                        final activo = e['activo'] == 1;
+                        return DataRow(
+                          cells: [
+                            DataCell(Text(e['mac_address'] ?? '-')),
+                            DataCell(Text(e['modulo'] ?? '-')),
+                            DataCell(Text(e['rol'] ?? '-')),
+                            DataCell(Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: activo
+                                    ? Colors.green.shade100
+                                    : Colors.red.shade100,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                activo ? 'Activo' : 'Inactivo',
+                                style: TextStyle(
+                                  color: activo ? Colors.green : Colors.red,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            )),
+                            DataCell(Text(
+                              e['ultima_conexion'] != null
+                                  ? DateFormat('yyyy-MM-dd HH:mm:ss').format(
+                                      DateTime.parse(e['ultima_conexion']))
+                                  : '-',
+                            )),
+                          ],
+                        );
+                      }).toList(),
+                    ),
+                  ),
+      ],
+    ),
+  );
+}
+
+
+  Widget _cardDashboard(String title, String value) {
+    return Card(
+      elevation: 4,
+      child: Container(
+        padding: const EdgeInsets.all(16),
+        width: 220,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title, style: const TextStyle(color: Colors.black54)),
+            const SizedBox(height: 8),
+            Text(value, style: const TextStyle(fontSize: 28, fontWeight: FontWeight.bold)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildUsuarios() {
+    return SingleChildScrollView(
+      child: Column(
+        children: [
+          const Text("👤 Gestión de usuarios", style: TextStyle(fontSize: 20)),
+          const SizedBox(height: 12),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Form(
+                key: _formUsuarioKey,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('Crear usuario', style: TextStyle(fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      controller: _nuevoNombreCtrl,
+                      decoration: const InputDecoration(labelText: 'Nombre completo'),
+                      validator: (v) => v == null || v.trim().isEmpty ? 'Ingrese nombre' : null,
+                    ),
+                    const SizedBox(height: 8),
+                    TextFormField(
+                      controller: _nuevoUsuarioCtrl,
+                      decoration: const InputDecoration(labelText: 'Usuario (login)'),
+                      validator: (v) => v == null || v.trim().isEmpty ? 'Ingrese usuario' : null,
+                    ),
+                    const SizedBox(height: 8),
+                    TextFormField(
+                      controller: _nuevoPassCtrl,
+                      decoration: const InputDecoration(labelText: 'Contraseña'),
+                      obscureText: true,
+                      validator: _validarPassword,
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: DropdownButtonFormField<String>(
+                            value: _nuevoModulo,
+                            decoration: const InputDecoration(labelText: 'Módulo'),
+                            items: ['1','2','3','4'].map((m) =>
+                                DropdownMenuItem(value: m, child: Text(m))).toList(),
+                            onChanged: (v) => setState(() => _nuevoModulo = v ?? '1'),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: DropdownButtonFormField<String>(
+                            value: _nuevoEstudio,
+                            decoration: const InputDecoration(labelText: 'Estudio'),
+                            items: ['Radiografía','Mamografía','Ecografía','Osteodensitometría']
+                                .map((s) => DropdownMenuItem(value: s, child: Text(s))).toList(),
+                            onChanged: (v) => setState(() => _nuevoEstudio = v ?? 'Radiografía'),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    _creatingUser
+                        ? const Center(child: CircularProgressIndicator())
+                        : ElevatedButton.icon(
+                            onPressed: _crearUsuario,
+                            icon: const Icon(Icons.add),
+                            label: const Text('Crear usuario'),
+                          ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          // Aquí podrías listar usuarios (añadir tabla CRUD), pero por brevedad lo dejo como TODO
+          const Text('Lista de usuarios (TODO)'),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildReportes() {
+    final df = DateFormat('yyyy-MM-dd');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text("📊 Reportes", style: TextStyle(fontSize: 20)),
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: DropdownButtonFormField<String>(
+                        value: _reporteTipo,
+                        decoration: const InputDecoration(labelText: 'Tipo de reporte'),
+                        items: const [
+                          DropdownMenuItem(value: 'usuarios', child: Text('Usuarios')),
+                          DropdownMenuItem(value: 'turnos', child: Text('Turnos')),
+                        ],
+                        onChanged: (v) => setState(() => _reporteTipo = v ?? 'usuarios'),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: InkWell(
+                        onTap: _pickFechaInicio,
+                        child: InputDecorator(
+                          decoration: const InputDecoration(labelText: 'Fecha inicio'),
+                          child: Text(_fechaInicio == null ? 'Seleccionar' : df.format(_fechaInicio!)),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: InkWell(
+                        onTap: _pickFechaFin,
+                        child: InputDecorator(
+                          decoration: const InputDecoration(labelText: 'Fecha fin'),
+                          child: Text(_fechaFin == null ? 'Seleccionar' : df.format(_fechaFin!)),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                _generandoReporte
+                    ? const CircularProgressIndicator()
+                    : ElevatedButton.icon(
+                        onPressed: _generarReporte,
+                        icon: const Icon(Icons.file_download),
+                        label: const Text('Generar y descargar Excel'),
+                      ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Notas:\n- El backend debe devolver una URL para descargar el archivo.\n- El excel puede incluir: (usuarios) primer login, veces logueado, tiempo total de sesión, turnos generados; (turnos) tiempos entre estados, módulo recepcionista, historial.',
+                  style: TextStyle(color: Colors.black54, fontSize: 12),
+                )
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildHistorial() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text("🕓 Historial de cambios", style: TextStyle(fontSize: 20)),
+        const SizedBox(height: 12),
+        _loadingHistorial
+            ? const Center(child: CircularProgressIndicator())
+            : Expanded(
+                child: ListView.builder(
+                  itemCount: _historial.length,
+                  itemBuilder: (context, i) {
+                    final h = _historial[i];
+                    final fecha = h['fecha'] ?? h['created_at'] ?? h['ts'] ?? '';
+                    return ListTile(
+                      title: Text(h['accion'] ?? '-'),
+                      subtitle: Text('${h['usuario'] ?? '-'} · ${h['detalle'] ?? ''}'),
+                      trailing: Text(fecha.toString()),
+                    );
+                  },
+                ),
+              ),
+      ],
+    );
+  }
+
+  Widget _buildConfiguracion() {
+    return const Center(child: Text("⚙️ Configuración del sistema (opciones)"));
+  }
+}
+portal admin
+----------------
+portalcambiar credenciales
+import 'package:flutter/material.dart';
+import 'package:dio/dio.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class CambiarCredencialesPage extends StatefulWidget {
+  const CambiarCredencialesPage({super.key});
+
+  @override
+  State<CambiarCredencialesPage> createState() => _CambiarCredencialesPageState();
+}
+
+class _CambiarCredencialesPageState extends State<CambiarCredencialesPage> {
+  final _formKey = GlobalKey<FormState>();
+  final _usuarioController = TextEditingController();
+  final _actualController = TextEditingController();
+  final _nuevaController = TextEditingController();
+  final _confirmarController = TextEditingController();
+
+  bool _loading = false;
+  String? _mensaje;
+
+  // 👁️ control de visibilidad de contraseñas
+  bool _verActual = false;
+  bool _verNueva = false;
+  bool _verConfirmar = false;
+
+  final Dio dio = Dio(BaseOptions(baseUrl: 'http://192.168.80.80:3000/api'));
+
+  @override
+  void dispose() {
+    _usuarioController.dispose();
+    _actualController.dispose();
+    _nuevaController.dispose();
+    _confirmarController.dispose();
+    super.dispose();
+  }
+
+  // ✅ Validador de contraseña
+  String? _validarPassword(String? v) {
+    if (v == null || v.isEmpty) return 'Ingrese una contraseña';
+    if (v.length < 6) return 'Mínimo 6 caracteres';
+
+    final hasUpper = RegExp(r'[A-Z]').hasMatch(v);
+    final hasDigit = RegExp(r'\d').hasMatch(v);
+    const String specialChars = "!@#\$%&=\\-_+[]{};:'\",.<>/?\\|`~?-";
+    final hasSpecial = v.split('').any((c) => specialChars.contains(c));
+
+    if (!hasUpper) return 'Debe contener al menos una letra mayúscula';
+    if (!hasDigit) return 'Debe contener al menos un número';
+    if (!hasSpecial) return 'Debe contener al menos un carácter especial (#\$%&= u otros)';
+    return null;
+  }
+
+  Future<void> _cambiarCredenciales() async {
+    if (!_formKey.currentState!.validate()) return;
+
+    setState(() {
+      _loading = true;
+      _mensaje = null;
+    });
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final idUsuario = prefs.getInt('userId');
+
+      if (idUsuario == null) {
+        setState(() => _mensaje = "❌ Error: No se encontró el ID del usuario.");
+        return;
+      }
+
+      final response = await dio.post(
+        '/cambiar-credenciales',
+        data: {
+          'id': idUsuario,
+          'nuevoUsuario': _usuarioController.text.trim(),
+          'nuevaPassword': _nuevaController.text.trim(),
+        },
+      );
+
+      if (response.statusCode == 200 && response.data['success'] == true) {
+        await prefs.setBool('credencialesActualizadas', true);
+        setState(() => _mensaje = "✅ Credenciales actualizadas correctamente");
+
+        // Regresar al login después de 2 segundos
+        Future.delayed(const Duration(seconds: 2), () {
+          Navigator.pushReplacementNamed(context, '/');
+        });
+      } else {
+        setState(() =>
+            _mensaje = "❌ ${response.data['message'] ?? 'Error al actualizar credenciales'}");
+      }
+    } catch (e) {
+      setState(() => _mensaje = "❌ Error: $e");
+    } finally {
+      setState(() => _loading = false);
+    }
+  }
+
+  void _logout() {
+    Navigator.pushReplacementNamed(context, '/');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text("Cambiar Credenciales"),
+        backgroundColor: Colors.indigo,
+        foregroundColor: Colors.white,
+        actions: [
+          IconButton(icon: const Icon(Icons.logout), onPressed: _logout)
+        ],
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Container(
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                boxShadow: const [
+                  BoxShadow(color: Colors.black26, blurRadius: 8, offset: Offset(0, 3))
+                ],
+              ),
+              child: Form(
+                key: _formKey,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      "Actualizar Usuario y Contraseña",
+                      style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 20),
+
+                    // 🧑 Nuevo usuario
+                    TextFormField(
+                      controller: _usuarioController,
+                      maxLength: 8, // 🔒 límite máximo de 8 caracteres
+                      decoration: const InputDecoration(
+                        labelText: "Nuevo Usuario (máx. 8 caracteres)",
+                        border: OutlineInputBorder(),
+                        counterText: '', // oculta contador
+                      ),
+                      validator: (value) =>
+                          value == null || value.isEmpty ? "Ingrese un usuario" : null,
+                    ),
+
+                    const SizedBox(height: 15),
+
+                    // 🔐 Contraseña actual
+                    TextFormField(
+                      controller: _actualController,
+                      obscureText: !_verActual,
+                      decoration: InputDecoration(
+                        labelText: "Contraseña Actual",
+                        border: const OutlineInputBorder(),
+                        suffixIcon: IconButton(
+                          icon: Icon(
+                            _verActual ? Icons.visibility_off : Icons.visibility,
+                          ),
+                          onPressed: () {
+                            setState(() => _verActual = !_verActual);
+                          },
+                        ),
+                      ),
+                      validator: (value) =>
+                          value == null || value.isEmpty ? "Ingrese su contraseña actual" : null,
+                    ),
+
+                    const SizedBox(height: 15),
+
+                    // 🔒 Nueva contraseña
+                    TextFormField(
+                      controller: _nuevaController,
+                      obscureText: !_verNueva,
+                      decoration: InputDecoration(
+                        labelText: "Nueva Contraseña",
+                        border: const OutlineInputBorder(),
+                        suffixIcon: IconButton(
+                          icon: Icon(
+                            _verNueva ? Icons.visibility_off : Icons.visibility,
+                          ),
+                          onPressed: () {
+                            setState(() => _verNueva = !_verNueva);
+                          },
+                        ),
+                      ),
+                      validator: (value) => _validarPassword(value),
+                    ),
+
+                    const SizedBox(height: 15),
+
+                    // ✅ Confirmar contraseña
+                    TextFormField(
+                      controller: _confirmarController,
+                      obscureText: !_verConfirmar,
+                      decoration: InputDecoration(
+                        labelText: "Confirmar Contraseña",
+                        border: const OutlineInputBorder(),
+                        suffixIcon: IconButton(
+                          icon: Icon(
+                            _verConfirmar ? Icons.visibility_off : Icons.visibility,
+                          ),
+                          onPressed: () {
+                            setState(() => _verConfirmar = !_verConfirmar);
+                          },
+                        ),
+                      ),
+                      validator: (value) =>
+                          value != _nuevaController.text ? "Las contraseñas no coinciden" : null,
+                    ),
+
+                    const SizedBox(height: 25),
+
+                    _loading
+                        ? const CircularProgressIndicator()
+                        : ElevatedButton.icon(
+                            onPressed: _cambiarCredenciales,
+                            icon: const Icon(Icons.save),
+                            label: const Text("Guardar Cambios"),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.indigo,
+                              foregroundColor: Colors.white,
+                              minimumSize: const Size(double.infinity, 50),
+                            ),
+                          ),
+                    const SizedBox(height: 15),
+
+                    if (_mensaje != null)
+                      Text(
+                        _mensaje!,
+                        style: TextStyle(
+                          color: _mensaje!.startsWith('✅') ? Colors.green : Colors.red,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+--------------
+portal ecografía 1
+import 'package:flutter/material.dart';
+import 'package:dio/dio.dart';
+import 'package:audioplayers/audioplayers.dart';
+import 'dart:async';
+
+class Ecografia1Page extends StatefulWidget {
+  const Ecografia1Page({super.key});
+
+  @override
+  State<Ecografia1Page> createState() => _Ecografia1PageState();
+}
+
+class _Ecografia1PageState extends State<Ecografia1Page> {
+  final Dio dio = Dio(BaseOptions(baseUrl: 'http://192.168.80.80:3000/api'));
+  final AudioPlayer _audioPlayer = AudioPlayer();
+  List<Map<String, dynamic>> turnos = [];
+  bool loading = false;
+  Timer? _timer;
+
+  final Map<int, DateTime> _ultimoLlamadoPorTurno = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _cargarTurnos();
+    _timer = Timer.periodic(const Duration(seconds: 10), (_) => _cargarTurnos());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _audioPlayer.dispose();
+    super.dispose();
+  }
+
+  Future<void> _cargarTurnos() async {
+    setState(() => loading = true);
+    try {
+      final res = await dio.get('/turnos-pendientes/ecografia/1');
+      setState(() => turnos = List<Map<String, dynamic>>.from(res.data));
+    } catch (e) {
+      debugPrint('Error al cargar turnos: $e');
+    } finally {
+      setState(() => loading = false);
+    }
+  }
+
+  Future<void> _actualizarTurno(String accion, int id) async {
+    final ahora = DateTime.now();
+    final endpoints = {
+      'llamar': '/turnos/llamar/$id',
+      'eliminar': '/turnos/eliminar/$id',
+      'cerrar': '/turnos/cerrar/$id',
+    };
+
+    // ⏳ Bloqueo de 10 s entre llamados
+    if (accion == 'llamar') {
+      if (_ultimoLlamadoPorTurno[id] != null &&
+          ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds < 10) {
+        final restante = 10 - ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('🚫 Espere $restante s antes de volver a llamar este turno'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+        return;
+      }
+      _ultimoLlamadoPorTurno[id] = ahora;
+    }
+
+    try {
+      await dio.request(
+        endpoints[accion]!,
+        options: Options(method: accion == 'eliminar' ? 'DELETE' : 'PUT'),
+      );
+
+      if (accion == 'llamar') {
+        await _reproducirSonido();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('📢 Turno llamado correctamente'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      } else if (accion == 'cerrar') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('✅ Turno cerrado correctamente')),
+        );
+      } else if (accion == 'eliminar') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('❌ Turno eliminado correctamente')),
+        );
+      }
+
+      _cargarTurnos();
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('⚠️ Error al ejecutar acción: $e'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+    }
+  }
+
+  Future<void> _reproducirSonido() async {
+    try {
+      await _audioPlayer.stop();
+      await _audioPlayer.play(AssetSource('alerta.mp3'));
+    } catch (e) {
+      debugPrint('Error reproduciendo sonido: $e');
+    }
+  }
+
+  void _logout() {
+    Navigator.pushReplacementNamed(context, '/');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.blue.shade50,
+      appBar: AppBar(
+        backgroundColor: Colors.blue.shade700,
+        foregroundColor: Colors.white,
+        title: const Text(
+          'Turnos Pendientes - Ecografía #1',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh, color: Colors.white),
+            tooltip: 'Actualizar turnos',
+            onPressed: _cargarTurnos,
+          ),
+          TextButton.icon(
+            onPressed: _logout,
+            icon: const Icon(Icons.logout, color: Colors.white),
+            label: const Text('Logout', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+      body: loading
+          ? const Center(child: CircularProgressIndicator())
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                return SingleChildScrollView(
+                  scrollDirection: Axis.vertical,
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minWidth: constraints.maxWidth,
+                      ),
+                      child: DataTable(
+                        headingRowColor: WidgetStateProperty.all(Colors.blue.shade700),
+                        dataRowMinHeight: 48, // 🔹 coherente con la tabla
+                        columnSpacing: 30,
+                        border: TableBorder.all(color: Colors.grey.shade300),
+                        columns: const [
+                          DataColumn(
+                            label: Text('ID',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Nombre',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Cédula',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Fecha y Hora',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Acciones',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                        ],
+                        rows: turnos.map((t) {
+                          return DataRow(
+                            color: WidgetStateProperty.all(
+                              t['estado'] == 'Llamado'
+                                  ? Colors.green[100]
+                                  : Colors.grey[50],
+                            ),
+                            cells: [
+                              DataCell(Text('${t['id']}')),
+                              DataCell(Text(t['nombre_cliente'] ?? '-')),
+                              DataCell(Text(t['cedula_cliente'] ?? '-')),
+                              DataCell(Text(
+                                DateTime.tryParse(t['fecha_hora'] ?? '') != null
+                                    ? DateTime.parse(t['fecha_hora'])
+                                        .toLocal()
+                                        .toString()
+                                        .substring(0, 19)
+                                    : '-',
+                              )),
+                              DataCell(Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  IconButton(
+                                    icon: const Icon(Icons.campaign, color: Colors.green),
+                                    tooltip: 'Llamar paciente',
+                                    onPressed: () => _actualizarTurno('llamar', t['id']),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.check_circle, color: Colors.blue),
+                                    tooltip: 'Cerrar turno',
+                                    onPressed: () => _actualizarTurno('cerrar', t['id']),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.delete, color: Colors.red),
+                                    tooltip: 'Eliminar turno',
+                                    onPressed: () => _actualizarTurno('eliminar', t['id']),
+                                  ),
+                                ],
+                              )),
+                            ],
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+------------
+portal ecografia 2 
+import 'package:flutter/material.dart';
+import 'package:dio/dio.dart';
+import 'package:audioplayers/audioplayers.dart';
+import 'dart:async';
+
+class Ecografia2Page extends StatefulWidget {
+  const Ecografia2Page({super.key});
+
+  @override
+  State<Ecografia2Page> createState() => _Ecografia2PageState();
+}
+
+class _Ecografia2PageState extends State<Ecografia2Page> {
+  final Dio dio = Dio(BaseOptions(baseUrl: 'http://192.168.80.80:3000/api'));
+  final AudioPlayer _audioPlayer = AudioPlayer();
+  List<Map<String, dynamic>> turnos = [];
+  bool loading = false;
+  Timer? _timer;
+
+  final Map<int, DateTime> _ultimoLlamadoPorTurno = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _cargarTurnos();
+    _timer = Timer.periodic(const Duration(seconds: 10), (_) => _cargarTurnos());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _audioPlayer.dispose();
+    super.dispose();
+  }
+
+  Future<void> _cargarTurnos() async {
+    setState(() => loading = true);
+    try {
+      final res = await dio.get('/turnos-pendientes/ecografia/2');
+      setState(() => turnos = List<Map<String, dynamic>>.from(res.data));
+    } catch (e) {
+      debugPrint('Error al cargar turnos: $e');
+    } finally {
+      setState(() => loading = false);
+    }
+  }
+
+  Future<void> _actualizarTurno(String accion, int id) async {
+    final ahora = DateTime.now();
+    final endpoints = {
+      'llamar': '/turnos/llamar/$id',
+      'eliminar': '/turnos/eliminar/$id',
+      'cerrar': '/turnos/cerrar/$id',
+    };
+
+    // ⏳ Bloqueo de 10 s entre llamados
+    if (accion == 'llamar') {
+      if (_ultimoLlamadoPorTurno[id] != null &&
+          ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds < 10) {
+        final restante = 10 - ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('🚫 Espere $restante s antes de volver a llamar este turno'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+        return;
+      }
+      _ultimoLlamadoPorTurno[id] = ahora;
+    }
+
+    try {
+      await dio.request(
+        endpoints[accion]!,
+        options: Options(method: accion == 'eliminar' ? 'DELETE' : 'PUT'),
+      );
+
+      if (accion == 'llamar') {
+        await _reproducirSonido();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('📢 Turno llamado correctamente'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      } else if (accion == 'cerrar') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('✅ Turno cerrado correctamente')),
+        );
+      } else if (accion == 'eliminar') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('❌ Turno eliminado correctamente')),
+        );
+      }
+
+      _cargarTurnos();
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('⚠️ Error al ejecutar acción: $e'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+    }
+  }
+
+  Future<void> _reproducirSonido() async {
+    try {
+      await _audioPlayer.stop();
+      await _audioPlayer.play(AssetSource('alerta.mp3'));
+    } catch (e) {
+      debugPrint('Error reproduciendo sonido: $e');
+    }
+  }
+
+  void _logout() {
+    Navigator.pushReplacementNamed(context, '/');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.blue.shade50,
+      appBar: AppBar(
+        backgroundColor: Colors.blue.shade700,
+        foregroundColor: Colors.white,
+        title: const Text(
+          'Turnos Pendientes - Ecografía #1',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh, color: Colors.white),
+            tooltip: 'Actualizar turnos',
+            onPressed: _cargarTurnos,
+          ),
+          TextButton.icon(
+            onPressed: _logout,
+            icon: const Icon(Icons.logout, color: Colors.white),
+            label: const Text('Logout', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+      body: loading
+          ? const Center(child: CircularProgressIndicator())
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                return SingleChildScrollView(
+                  scrollDirection: Axis.vertical,
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minWidth: constraints.maxWidth,
+                      ),
+                      child: DataTable(
+                        headingRowColor: WidgetStateProperty.all(Colors.blue.shade700),
+                        dataRowMinHeight: 48, // 🔹 coherente con la tabla
+                        columnSpacing: 30,
+                        border: TableBorder.all(color: Colors.grey.shade300),
+                        columns: const [
+                          DataColumn(
+                            label: Text('ID',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Nombre',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Cédula',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Fecha y Hora',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Acciones',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                        ],
+                        rows: turnos.map((t) {
+                          return DataRow(
+                            color: WidgetStateProperty.all(
+                              t['estado'] == 'Llamado'
+                                  ? Colors.green[100]
+                                  : Colors.grey[50],
+                            ),
+                            cells: [
+                              DataCell(Text('${t['id']}')),
+                              DataCell(Text(t['nombre_cliente'] ?? '-')),
+                              DataCell(Text(t['cedula_cliente'] ?? '-')),
+                              DataCell(Text(
+                                DateTime.tryParse(t['fecha_hora'] ?? '') != null
+                                    ? DateTime.parse(t['fecha_hora'])
+                                        .toLocal()
+                                        .toString()
+                                        .substring(0, 19)
+                                    : '-',
+                              )),
+                              DataCell(Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  IconButton(
+                                    icon: const Icon(Icons.campaign, color: Colors.green),
+                                    tooltip: 'Llamar paciente',
+                                    onPressed: () => _actualizarTurno('llamar', t['id']),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.check_circle, color: Colors.blue),
+                                    tooltip: 'Cerrar turno',
+                                    onPressed: () => _actualizarTurno('cerrar', t['id']),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.delete, color: Colors.red),
+                                    tooltip: 'Eliminar turno',
+                                    onPressed: () => _actualizarTurno('eliminar', t['id']),
+                                  ),
+                                ],
+                              )),
+                            ],
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+-------------
+portal ecografía 3
+import 'package:flutter/material.dart';
+import 'package:dio/dio.dart';
+import 'package:audioplayers/audioplayers.dart';
+import 'dart:async';
+
+class Ecografia3Page extends StatefulWidget {
+  const Ecografia3Page({super.key});
+
+  @override
+  State<Ecografia3Page> createState() => _Ecografia3PageState();
+}
+
+class _Ecografia3PageState extends State<Ecografia3Page> {
+  final Dio dio = Dio(BaseOptions(baseUrl: 'http://192.168.80.80:3000/api'));
+  final AudioPlayer _audioPlayer = AudioPlayer();
+  List<Map<String, dynamic>> turnos = [];
+  bool loading = false;
+  Timer? _timer;
+
+  final Map<int, DateTime> _ultimoLlamadoPorTurno = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _cargarTurnos();
+    _timer = Timer.periodic(const Duration(seconds: 10), (_) => _cargarTurnos());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _audioPlayer.dispose();
+    super.dispose();
+  }
+
+  Future<void> _cargarTurnos() async {
+    setState(() => loading = true);
+    try {
+      final res = await dio.get('/turnos-pendientes/ecografia/3');
+      setState(() => turnos = List<Map<String, dynamic>>.from(res.data));
+    } catch (e) {
+      debugPrint('Error al cargar turnos: $e');
+    } finally {
+      setState(() => loading = false);
+    }
+  }
+
+  Future<void> _actualizarTurno(String accion, int id) async {
+    final ahora = DateTime.now();
+    final endpoints = {
+      'llamar': '/turnos/llamar/$id',
+      'eliminar': '/turnos/eliminar/$id',
+      'cerrar': '/turnos/cerrar/$id',
+    };
+
+    // ⏳ Bloqueo de 10 s entre llamados
+    if (accion == 'llamar') {
+      if (_ultimoLlamadoPorTurno[id] != null &&
+          ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds < 10) {
+        final restante = 10 - ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('🚫 Espere $restante s antes de volver a llamar este turno'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+        return;
+      }
+      _ultimoLlamadoPorTurno[id] = ahora;
+    }
+
+    try {
+      await dio.request(
+        endpoints[accion]!,
+        options: Options(method: accion == 'eliminar' ? 'DELETE' : 'PUT'),
+      );
+
+      if (accion == 'llamar') {
+        await _reproducirSonido();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('📢 Turno llamado correctamente'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      } else if (accion == 'cerrar') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('✅ Turno cerrado correctamente')),
+        );
+      } else if (accion == 'eliminar') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('❌ Turno eliminado correctamente')),
+        );
+      }
+
+      _cargarTurnos();
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('⚠️ Error al ejecutar acción: $e'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+    }
+  }
+
+  Future<void> _reproducirSonido() async {
+    try {
+      await _audioPlayer.stop();
+      await _audioPlayer.play(AssetSource('alerta.mp3'));
+    } catch (e) {
+      debugPrint('Error reproduciendo sonido: $e');
+    }
+  }
+
+  void _logout() {
+    Navigator.pushReplacementNamed(context, '/');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.blue.shade50,
+      appBar: AppBar(
+        backgroundColor: Colors.blue.shade700,
+        foregroundColor: Colors.white,
+        title: const Text(
+          'Turnos Pendientes - Ecografía #1',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh, color: Colors.white),
+            tooltip: 'Actualizar turnos',
+            onPressed: _cargarTurnos,
+          ),
+          TextButton.icon(
+            onPressed: _logout,
+            icon: const Icon(Icons.logout, color: Colors.white),
+            label: const Text('Logout', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+      body: loading
+          ? const Center(child: CircularProgressIndicator())
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                return SingleChildScrollView(
+                  scrollDirection: Axis.vertical,
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minWidth: constraints.maxWidth,
+                      ),
+                      child: DataTable(
+                        headingRowColor: WidgetStateProperty.all(Colors.blue.shade700),
+                        dataRowMinHeight: 48, // 🔹 coherente con la tabla
+                        columnSpacing: 30,
+                        border: TableBorder.all(color: Colors.grey.shade300),
+                        columns: const [
+                          DataColumn(
+                            label: Text('ID',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Nombre',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Cédula',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Fecha y Hora',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Acciones',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                        ],
+                        rows: turnos.map((t) {
+                          return DataRow(
+                            color: WidgetStateProperty.all(
+                              t['estado'] == 'Llamado'
+                                  ? Colors.green[100]
+                                  : Colors.grey[50],
+                            ),
+                            cells: [
+                              DataCell(Text('${t['id']}')),
+                              DataCell(Text(t['nombre_cliente'] ?? '-')),
+                              DataCell(Text(t['cedula_cliente'] ?? '-')),
+                              DataCell(Text(
+                                DateTime.tryParse(t['fecha_hora'] ?? '') != null
+                                    ? DateTime.parse(t['fecha_hora'])
+                                        .toLocal()
+                                        .toString()
+                                        .substring(0, 19)
+                                    : '-',
+                              )),
+                              DataCell(Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  IconButton(
+                                    icon: const Icon(Icons.campaign, color: Colors.green),
+                                    tooltip: 'Llamar paciente',
+                                    onPressed: () => _actualizarTurno('llamar', t['id']),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.check_circle, color: Colors.blue),
+                                    tooltip: 'Cerrar turno',
+                                    onPressed: () => _actualizarTurno('cerrar', t['id']),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.delete, color: Colors.red),
+                                    tooltip: 'Eliminar turno',
+                                    onPressed: () => _actualizarTurno('eliminar', t['id']),
+                                  ),
+                                ],
+                              )),
+                            ],
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+----------
+portal login 
+import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import '../services/api_service.dart';
+
+class LoginPage extends StatefulWidget {
+  const LoginPage({super.key});
+
+  @override
+  State<LoginPage> createState() => _LoginPageState();
+}
+
+class _LoginPageState extends State<LoginPage> {
+  final TextEditingController usuarioCtrl = TextEditingController();
+  final TextEditingController passwordCtrl = TextEditingController();
+  final ApiService api = ApiService();
+  bool isLoading = false;
+  String? errorMsg;
+
+  Future<void> _login() async {
+    setState(() {
+      isLoading = true;
+      errorMsg = null;
+    });
+
+    final res = await api.login(
+      usuarioCtrl.text.trim(),
+      passwordCtrl.text.trim(),
+    );
+
+    setState(() => isLoading = false);
+
+    if (res['success'] == true) {
+      final prefs = await SharedPreferences.getInstance();
+
+      // Guardamos datos clave si existen
+      if (res['token'] != null) {
+        await prefs.setString('token', res['token']);
+      }
+      if (res['id'] != null) {
+        await prefs.setInt('userId', res['id']);
+      } else if (res['userId'] != null) {
+        await prefs.setInt('userId', res['userId']);
+      }
+
+      // 🔹 Detectar primer login directamente desde la respuesta del backend
+      if (res['primerLogin'] == true) {
+        await prefs.setBool('credencialesActualizadas', false);
+        Navigator.pushReplacementNamed(context, '/cambiar-credenciales');
+        return;
+      }
+
+      // 🔹 Redirección normal según cargo o URL
+      final redirect = res['redirectUrl'] ?? '';
+      if (redirect.contains('admin')) {
+        Navigator.pushReplacementNamed(context, '/admin');
+      } else if (redirect.contains('recepcionista1')) {
+        Navigator.pushReplacementNamed(context, '/recepcionista');
+      } else if (redirect.contains('recepcionista2')) {
+        Navigator.pushReplacementNamed(context, '/recepcionista2');
+      } else if (redirect.contains('recepcionista3')) {
+        Navigator.pushReplacementNamed(context, '/recepcionista3');
+      } else if (redirect.contains('recepcionista4')) {
+        Navigator.pushReplacementNamed(context, '/recepcionista4');
+      } else if (redirect.contains('mamografia')) {
+        Navigator.pushReplacementNamed(context, '/mamografia');
+      } else if (redirect.contains('ecografia1')) {
+        Navigator.pushReplacementNamed(context, '/ecografia1');
+      } else if (redirect.contains('ecografia2')) {
+        Navigator.pushReplacementNamed(context, '/ecografia2');
+      } else if (redirect.contains('ecografia3')) {
+        Navigator.pushReplacementNamed(context, '/ecografia3');
+      } else if (redirect.contains('osteodensitometria')) {
+        Navigator.pushReplacementNamed(context, '/osteodensitometria');
+      } else if (redirect.contains('radiografia')) {
+        Navigator.pushReplacementNamed(context, '/radiografia');
+      } else {
+        Navigator.pushReplacementNamed(context, '/home');
+      }
+    } else {
+      setState(() {
+        errorMsg = res['message'] ?? 'Credenciales incorrectas';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.grey[200],
+      body: Center(
+        child: Card(
+          elevation: 8,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          margin: const EdgeInsets.all(24),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: SizedBox(
+              width: 340,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    'Iniciar Sesión',
+                    style: TextStyle(fontSize: 26, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 24),
+                  TextField(
+                    controller: usuarioCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Usuario',
+                      prefixIcon: Icon(Icons.person),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: passwordCtrl,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Contraseña',
+                      prefixIcon: Icon(Icons.lock),
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  if (errorMsg != null)
+                    Text(
+                      errorMsg!,
+                      style: const TextStyle(color: Colors.red),
+                    ),
+                  const SizedBox(height: 12),
+                  ElevatedButton(
+                    onPressed: isLoading ? null : _login,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.indigo,
+                      minimumSize: const Size(double.infinity, 48),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: isLoading
+                        ? const CircularProgressIndicator(color: Colors.white)
+                        : const Text(
+                            'Entrar',
+                            style: TextStyle(color: Colors.white),
+                          ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+----------
+portal mamografía 
+import 'package:flutter/material.dart';
+import 'package:dio/dio.dart';
+import 'package:audioplayers/audioplayers.dart';
+import 'dart:async';
+
+class MamografiaPage extends StatefulWidget {
+  const MamografiaPage({super.key});
+
+  @override
+  State<MamografiaPage> createState() => _MamografiaPageState();
+}
+
+class _MamografiaPageState extends State<MamografiaPage> {
+  final Dio dio = Dio(BaseOptions(baseUrl: 'http://192.168.80.80:3000/api'));
+  final AudioPlayer _audioPlayer = AudioPlayer();
+
+  List<Map<String, dynamic>> turnos = [];
+  bool loading = false;
+  Timer? _timer;
+
+  // 🔒 Control de bloqueo por turno (10 s entre llamados)
+  final Map<int, DateTime> _ultimoLlamadoPorTurno = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _cargarTurnos();
+    _timer = Timer.periodic(const Duration(seconds: 10), (_) => _cargarTurnos());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _audioPlayer.dispose();
+    super.dispose();
+  }
+
+  Future<void> _cargarTurnos() async {
+    setState(() => loading = true);
+    try {
+      final res = await dio.get('/turnos-pendientes/mamografia');
+      setState(() => turnos = List<Map<String, dynamic>>.from(res.data));
+    } catch (e) {
+      debugPrint('Error al cargar turnos: $e');
+    } finally {
+      setState(() => loading = false);
+    }
+  }
+
+  Future<void> _actualizarTurno(String accion, int id) async {
+    final ahora = DateTime.now();
+    final endpoints = {
+      'llamar': '/turnos/llamar/$id',
+      'eliminar': '/turnos/eliminar/$id',
+      'cerrar': '/turnos/cerrar/$id',
+    };
+
+    // ⏳ Bloqueo de 10 s entre llamados del mismo turno
+    if (accion == 'llamar') {
+      if (_ultimoLlamadoPorTurno[id] != null &&
+          ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds < 10) {
+        final restante = 10 - ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('🚫 Espere $restante s antes de volver a llamar este turno'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+        return;
+      }
+      _ultimoLlamadoPorTurno[id] = ahora;
+    }
+
+    try {
+      await dio.request(
+        endpoints[accion]!,
+        options: Options(method: accion == 'eliminar' ? 'DELETE' : 'PUT'),
+      );
+
+      // 🔊 Sonido y notificaciones
+      if (accion == 'llamar') {
+        await _reproducirSonido();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('📢 Turno llamado correctamente'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      } else if (accion == 'cerrar') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('✅ Turno cerrado correctamente')),
+        );
+      } else if (accion == 'eliminar') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('❌ Turno eliminado correctamente')),
+        );
+      }
+
+      _cargarTurnos();
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('⚠️ Error al ejecutar acción: $e'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+    }
+  }
+
+  // 🔊 Reproduce el sonido de alerta
+  Future<void> _reproducirSonido() async {
+    try {
+      await _audioPlayer.stop();
+      await _audioPlayer.play(AssetSource('alerta.mp3'));
+    } catch (e) {
+      debugPrint('Error reproduciendo sonido: $e');
+    }
+  }
+
+  void _logout() {
+    Navigator.pushReplacementNamed(context, '/');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.pink.shade50,
+      appBar: AppBar(
+        backgroundColor: Colors.pink.shade700,
+        foregroundColor: Colors.white,
+        title: const Text(
+          'Turnos Pendientes - Mamografía',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh, color: Colors.white),
+            tooltip: 'Actualizar turnos',
+            onPressed: _cargarTurnos,
+          ),
+          TextButton.icon(
+            onPressed: _logout,
+            icon: const Icon(Icons.logout, color: Colors.white),
+            label: const Text('Logout', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+      body: loading
+          ? const Center(child: CircularProgressIndicator())
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                return SingleChildScrollView(
+                  scrollDirection: Axis.vertical,
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minWidth: constraints.maxWidth,
+                      ),
+                      child: DataTable(
+                        headingRowColor: WidgetStateProperty.all(Colors.pink.shade700),
+                        dataRowMinHeight: 48, // 🔹 Altura estándar sin conflicto
+                        columnSpacing: 30,
+                        border: TableBorder.all(color: Colors.grey.shade300),
+                        columns: const [
+                          DataColumn(
+                            label: Text('ID',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Nombre',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Cédula',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Fecha y Hora',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Acciones',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                        ],
+                        rows: turnos.map((t) {
+                          return DataRow(
+                            color: WidgetStateProperty.all(
+                              t['estado'] == 'Llamado'
+                                  ? Colors.green[100]
+                                  : Colors.grey[50],
+                            ),
+                            cells: [
+                              DataCell(Text('${t['id']}')),
+                              DataCell(Text(t['nombre_cliente'] ?? '-')),
+                              DataCell(Text(t['cedula_cliente'] ?? '-')),
+                              DataCell(Text(
+                                DateTime.tryParse(t['fecha_hora'] ?? '') != null
+                                    ? DateTime.parse(t['fecha_hora'])
+                                        .toLocal()
+                                        .toString()
+                                        .substring(0, 19)
+                                    : '-',
+                              )),
+                              DataCell(Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  IconButton(
+                                    icon: const Icon(Icons.campaign, color: Colors.green),
+                                    tooltip: 'Llamar paciente',
+                                    onPressed: () => _actualizarTurno('llamar', t['id']),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.check_circle, color: Colors.blue),
+                                    tooltip: 'Cerrar turno',
+                                    onPressed: () => _actualizarTurno('cerrar', t['id']),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.delete, color: Colors.red),
+                                    tooltip: 'Eliminar turno',
+                                    onPressed: () => _actualizarTurno('eliminar', t['id']),
+                                  ),
+                                ],
+                              )),
+                            ],
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+-------------------
+portal osteodensitometria
+import 'package:flutter/material.dart';
+import 'package:dio/dio.dart';
+import 'package:audioplayers/audioplayers.dart';
+import 'dart:async';
+
+class OsteodensitometriaPage extends StatefulWidget {
+  const OsteodensitometriaPage({super.key});
+
+  @override
+  State<OsteodensitometriaPage> createState() => _OsteodensitometriaPageState();
+}
+
+class _OsteodensitometriaPageState extends State<OsteodensitometriaPage> {
+  final Dio dio = Dio(BaseOptions(baseUrl: 'http://192.168.80.80:3000/api'));
+  final AudioPlayer _audioPlayer = AudioPlayer();
+
+  List<Map<String, dynamic>> turnos = [];
+  bool loading = false;
+  Timer? _timer;
+
+  // 🔒 Control de bloqueo por turno (10 s entre llamados)
+  final Map<int, DateTime> _ultimoLlamadoPorTurno = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _cargarTurnos();
+    _timer = Timer.periodic(const Duration(seconds: 10), (_) => _cargarTurnos());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _audioPlayer.dispose();
+    super.dispose();
+  }
+
+  Future<void> _cargarTurnos() async {
+    setState(() => loading = true);
+    try {
+      final res = await dio.get('/turnos-pendientes/osteodensitometria');
+      setState(() => turnos = List<Map<String, dynamic>>.from(res.data));
+    } catch (e) {
+      debugPrint('Error al cargar turnos: $e');
+    } finally {
+      setState(() => loading = false);
+    }
+  }
+
+  Future<void> _actualizarTurno(String accion, int id) async {
+    final ahora = DateTime.now();
+    final endpoints = {
+      'llamar': '/turnos/llamar/$id',
+      'eliminar': '/turnos/eliminar/$id',
+      'cerrar': '/turnos/cerrar/$id',
+    };
+
+    // ⏳ Bloqueo de 10 s entre llamados del mismo turno
+    if (accion == 'llamar') {
+      if (_ultimoLlamadoPorTurno[id] != null &&
+          ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds < 10) {
+        final restante = 10 - ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('🚫 Espere $restante s antes de volver a llamar este turno'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+        return;
+      }
+      _ultimoLlamadoPorTurno[id] = ahora;
+    }
+
+    try {
+      await dio.request(
+        endpoints[accion]!,
+        options: Options(method: accion == 'eliminar' ? 'DELETE' : 'PUT'),
+      );
+
+      // 🔊 Sonido y notificaciones
+      if (accion == 'llamar') {
+        await _reproducirSonido();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('📢 Turno llamado correctamente'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      } else if (accion == 'cerrar') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('✅ Turno cerrado correctamente')),
+        );
+      } else if (accion == 'eliminar') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('❌ Turno eliminado correctamente')),
+        );
+      }
+
+      _cargarTurnos();
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('⚠️ Error al ejecutar acción: $e'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+    }
+  }
+
+  // 🔊 Reproduce el sonido de alerta
+  Future<void> _reproducirSonido() async {
+    try {
+      await _audioPlayer.stop();
+      await _audioPlayer.play(AssetSource('alerta.mp3'));
+    } catch (e) {
+      debugPrint('Error reproduciendo sonido: $e');
+    }
+  }
+
+  void _logout() {
+    Navigator.pushReplacementNamed(context, '/');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.teal.shade50,
+      appBar: AppBar(
+        backgroundColor: Colors.teal.shade700,
+        foregroundColor: Colors.white,
+        title: const Text(
+          'Turnos Pendientes - Osteodensitometría',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh, color: Colors.white),
+            tooltip: 'Actualizar turnos',
+            onPressed: _cargarTurnos,
+          ),
+          TextButton.icon(
+            onPressed: _logout,
+            icon: const Icon(Icons.logout, color: Colors.white),
+            label: const Text('Logout', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+      body: loading
+          ? const Center(child: CircularProgressIndicator())
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                return SingleChildScrollView(
+                  scrollDirection: Axis.vertical,
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minWidth: constraints.maxWidth,
+                      ),
+                      child: DataTable(
+                        headingRowColor: WidgetStateProperty.all(Colors.teal.shade700),
+                        dataRowMinHeight: 48,
+                        columnSpacing: 30,
+                        border: TableBorder.all(color: Colors.grey.shade300),
+                        columns: const [
+                          DataColumn(
+                            label: Text('ID',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Nombre',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Cédula',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Fecha y Hora',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                          DataColumn(
+                            label: Text('Acciones',
+                                style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          ),
+                        ],
+                        rows: turnos.map((t) {
+                          return DataRow(
+                            color: WidgetStateProperty.all(
+                              t['estado'] == 'Llamado'
+                                  ? Colors.green[100]
+                                  : Colors.grey[50],
+                            ),
+                            cells: [
+                              DataCell(Text('${t['id']}')),
+                              DataCell(Text(t['nombre_cliente'] ?? '-')),
+                              DataCell(Text(t['cedula_cliente'] ?? '-')),
+                              DataCell(Text(
+                                DateTime.tryParse(t['fecha_hora'] ?? '') != null
+                                    ? DateTime.parse(t['fecha_hora'])
+                                        .toLocal()
+                                        .toString()
+                                        .substring(0, 19)
+                                    : '-',
+                              )),
+                              DataCell(Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  IconButton(
+                                    icon: const Icon(Icons.campaign, color: Colors.green),
+                                    tooltip: 'Llamar paciente',
+                                    onPressed: () => _actualizarTurno('llamar', t['id']),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.check_circle, color: Colors.blue),
+                                    tooltip: 'Cerrar turno',
+                                    onPressed: () => _actualizarTurno('cerrar', t['id']),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.delete, color: Colors.red),
+                                    tooltip: 'Eliminar turno',
+                                    onPressed: () => _actualizarTurno('eliminar', t['id']),
+                                  ),
+                                ],
+                              )),
+                            ],
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+-------------
+portal radiografia 
+import 'package:flutter/material.dart';
+import 'package:dio/dio.dart';
+import 'package:audioplayers/audioplayers.dart';
+import 'dart:async';
+
+class RadiografiaPage extends StatefulWidget {
+  const RadiografiaPage({super.key});
+
+  @override
+  State<RadiografiaPage> createState() => _RadiografiaPageState();
+}
+
+class _RadiografiaPageState extends State<RadiografiaPage> {
+  final Dio dio = Dio(BaseOptions(baseUrl: 'http://192.168.80.80:3000/api'));
+  final AudioPlayer _audioPlayer = AudioPlayer();
+  List<Map<String, dynamic>> turnos = [];
+  bool loading = false;
+  Timer? _timer;
+  final Map<int, DateTime> _ultimoLlamadoPorTurno = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _cargarTurnos();
+    _timer = Timer.periodic(const Duration(seconds: 10), (_) => _cargarTurnos());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _audioPlayer.dispose();
+    super.dispose();
+  }
+
+  Future<void> _cargarTurnos() async {
+    setState(() => loading = true);
+    try {
+      final res = await dio.get('/turnos-pendientes/radiografia');
+      setState(() => turnos = List<Map<String, dynamic>>.from(res.data));
+    } catch (e) {
+      debugPrint('Error al cargar turnos: $e');
+    } finally {
+      setState(() => loading = false);
+    }
+  }
+
+  Future<void> _accionTurno(String tipo, int id) async {
+    final ahora = DateTime.now();
+    final endpoints = {
+      'llamar': '/turnos/llamar/$id',
+      'eliminar': '/turnos/eliminar/$id',
+      'cerrar': '/turnos/cerrar/$id',
+    };
+
+    if (tipo == 'llamar') {
+      if (_ultimoLlamadoPorTurno[id] != null &&
+          ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds < 10) {
+        final restante = 10 - ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('🚫 Espere $restante segundos antes de volver a llamar este turno'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+        return;
+      }
+      _ultimoLlamadoPorTurno[id] = ahora;
+    }
+
+    try {
+      await dio.request(
+        endpoints[tipo]!,
+        options: Options(method: tipo == 'eliminar' ? 'DELETE' : 'PUT'),
+      );
+
+      if (tipo == 'llamar') {
+        await _reproducirSonido();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('📢 Turno llamado correctamente'),
+            backgroundColor: Colors.green,
+          ),
+        );
+      } else if (tipo == 'cerrar') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('✅ Turno cerrado correctamente')),
+        );
+      } else if (tipo == 'eliminar') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('❌ Turno eliminado correctamente')),
+        );
+      }
+
+      _cargarTurnos();
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('⚠️ Error al ejecutar acción: $e'),
+          backgroundColor: Colors.orange,
+        ),
+      );
+    }
+  }
+
+  Future<void> _reproducirSonido() async {
+    try {
+      await _audioPlayer.stop();
+      await _audioPlayer.play(AssetSource('alerta.mp3'));
+    } catch (e) {
+      debugPrint('Error reproduciendo sonido: $e');
+    }
+  }
+
+  void _logout() {
+    Navigator.pushReplacementNamed(context, '/');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.blue.shade50,
+      appBar: AppBar(
+        backgroundColor: Colors.blue.shade700,
+        foregroundColor: Colors.white,
+        title: const Text(
+          'Turnos Pendientes - Radiografía',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh, color: Colors.white),
+            tooltip: 'Actualizar turnos',
+            onPressed: _cargarTurnos,
+          ),
+          TextButton.icon(
+            onPressed: _logout,
+            icon: const Icon(Icons.logout, color: Colors.white),
+            label: const Text('Logout', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+      body: loading
+          ? const Center(child: CircularProgressIndicator())
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                return SingleChildScrollView(
+                  scrollDirection: Axis.vertical,
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minWidth: constraints.maxWidth,
+                      ),
+                      child: DataTable(
+                        headingRowColor: WidgetStateProperty.all(Colors.blue.shade700),
+                        dataRowMinHeight: 48, // 🔹 Valor fijo y coherente
+                        columnSpacing: 30,
+                        border: TableBorder.all(color: Colors.grey.shade300),
+                        columns: const [
+                          DataColumn(
+                              label: Text('ID',
+                                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold))),
+                          DataColumn(
+                              label: Text('Nombre',
+                                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold))),
+                          DataColumn(
+                              label: Text('Cédula',
+                                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold))),
+                          DataColumn(
+                              label: Text('Fecha y Hora',
+                                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold))),
+                          DataColumn(
+                              label: Text('Acciones',
+                                  style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold))),
+                        ],
+                        rows: turnos.map((t) {
+                          return DataRow(
+                            color: WidgetStateProperty.all(
+                              t['estado'] == 'Llamado'
+                                  ? Colors.green[100]
+                                  : Colors.grey[50],
+                            ),
+                            cells: [
+                              DataCell(Text('${t['id']}')),
+                              DataCell(Text(t['nombre_cliente'] ?? '-')),
+                              DataCell(Text(t['cedula_cliente'] ?? '-')),
+                              DataCell(Text(
+                                DateTime.tryParse(t['fecha_hora'] ?? '') != null
+                                    ? DateTime.parse(t['fecha_hora'])
+                                        .toLocal()
+                                        .toString()
+                                        .substring(0, 19)
+                                    : '-',
+                              )),
+                              DataCell(Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  IconButton(
+                                    icon: const Icon(Icons.campaign, color: Colors.green),
+                                    tooltip: 'Llamar paciente',
+                                    onPressed: () => _accionTurno('llamar', t['id']),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.check_circle, color: Colors.blue),
+                                    tooltip: 'Cerrar turno',
+                                    onPressed: () => _accionTurno('cerrar', t['id']),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.delete, color: Colors.red),
+                                    tooltip: 'Eliminar turno',
+                                    onPressed: () => _accionTurno('eliminar', t['id']),
+                                  ),
+                                ],
+                              )),
+                            ],
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+--------------------
+portal recepcionista 1
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'dart:convert';
+import 'package:flutter/services.dart';
+
+class Recepcionista1Page extends StatefulWidget {
+  const Recepcionista1Page({super.key});
+
+  @override
+  State<Recepcionista1Page> createState() => _Recepcionista1PageState();
+}
+
+class _Recepcionista1PageState extends State<Recepcionista1Page> {
+  List<dynamic> turnos = [];
+  bool cargando = false;
+
+  // Bloqueos individuales para cada turno
+  Map<int, DateTime> _ultimoLlamadoPorTurno = {};
+
+  Future<void> cargarTurnos() async {
+    setState(() => cargando = true);
+    try {
+      final response =
+          await http.get(Uri.parse('http://192.168.80.80:3000/api/turnos-pendientes'));
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body);
+        setState(() {
+          turnos = data;
+        });
+      }
+    } catch (e) {
+      print("Error al cargar turnos: $e");
+    }
+    setState(() => cargando = false);
+  }
+
+  Future<void> guardarCambios(Map<String, dynamic> t) async {
+    try {
+      final response = await http.put(
+        Uri.parse('http://192.168.80.80:3000/api/actualizar-datos-turno/${t["id"]}'),
+        headers: {"Content-Type": "application/json"},
+        body: json.encode({
+          "nombre": t["nombre_cliente"],
+          "cedula": t["cedula_cliente"],
+          "estudio": t["estudio"],
+          "financiamiento": t["tipo_financiamiento"],
+          "preferencial": t["preferencial"],
+          "modulo_estudio": int.tryParse(t["modulo_estudio"].toString()) ?? 1,
+          "recepcionista_id": int.tryParse(t["recepcionista_id"].toString()) ?? 1,
+        }),
+      );
+
+      if (response.statusCode == 200) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("✅ Cambios guardados correctamente")),
+        );
+        cargarTurnos();
+      } else {
+        print("Error al guardar cambios: ${response.body}");
+      }
+    } catch (e) {
+      print("Error al guardar cambios: $e");
+    }
+  }
+
+  Future<void> llamarTurno(int id, int modulo) async {
+  final ahora = DateTime.now();
+  const recepcionistaId = 1; // ← ID fijo para este portal (Recepcionista 3)
+
+  // Evita que el mismo recepcionista llame dos veces seguidas muy rápido
+  if (_ultimoLlamadoPorTurno[id] != null &&
+      ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds < 10) {
+    final restante = 10 - ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text("🚫 Espere $restante segundos antes de volver a llamar este turno"),
+        backgroundColor: Colors.redAccent,
+      ),
+    );
+    return;
+  }
+
+  _ultimoLlamadoPorTurno[id] = ahora;
+
+  try {
+    final response = await http.put(
+      Uri.parse('http://192.168.80.80:3000/api/turnos/llamar/$id'),
+      headers: {"Content-Type": "application/json"},
+      body: json.encode({
+        "recepcionista_id": recepcionistaId, // ✅ nuevo parámetro obligatorio
+      }),
+    );
+
+    if (response.statusCode == 200) {
+      final data = json.decode(response.body);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("📢 ${data['message']}"),
+          backgroundColor: Colors.green,
+        ),
+      );
+      cargarTurnos();
+    } else {
+      final data = json.decode(response.body);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("⚠️ ${data['message'] ?? 'Error al llamar turno'}"),
+          backgroundColor: Colors.orange,
+        ),
+      );
+    }
+  } catch (e) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text("❌ Error de conexión: $e"),
+        backgroundColor: Colors.red,
+      ),
+    );
+  }
+}
+
+  Future<void> enviarAEstudio(int id) async {
+    try {
+      await http.put(Uri.parse('http://192.168.80.80:3000/api/turnos/enviar-al-estudio/$id'));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text("✅ Enviado a estudio")));
+      cargarTurnos();
+    } catch (e) {
+      print("Error al enviar a estudio: $e");
+    }
+  }
+
+  Future<void> eliminarTurno(int id) async {
+    await http.delete(Uri.parse('http://192.168.80.80:3000/api/eliminar-turno/$id'));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text("❌ Turno eliminado")));
+    cargarTurnos();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    cargarTurnos();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text("Turnos Pendientes - Recepcionista 1"),
+        actions: [
+          IconButton(icon: const Icon(Icons.refresh), onPressed: cargarTurnos),
+          IconButton(
+            icon: const Icon(Icons.logout),
+            onPressed: () => Navigator.pushReplacementNamed(context, '/'),
+          )
+        ],
+      ),
+      body: cargando
+          ? const Center(child: CircularProgressIndicator())
+          : SingleChildScrollView(
+              scrollDirection: Axis.vertical,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: DataTable(
+                  columnSpacing: 25,
+                  columns: const [
+                    DataColumn(label: Text("ID")),
+                    DataColumn(label: Text("Nombre")),
+                    DataColumn(label: Text("Cédula")),
+                    DataColumn(label: Text("Estudio")),
+                    DataColumn(label: Text("Módulo")),
+                    DataColumn(label: Text("Crédito")),
+                    DataColumn(label: Text("Preferencial")),
+                    DataColumn(label: Text("Recepcionista")),
+                    DataColumn(label: Text("Fecha y Hora")),
+                    DataColumn(label: Text("Acciones")),
+                  ],
+                  rows: turnos.map((t) {
+                    return DataRow(
+                      cells: [
+                        DataCell(Text(t["id"].toString())),
+                        DataCell(
+                          TextFormField(
+                            initialValue: t["nombre_cliente"] ?? "",
+                            inputFormatters: [
+                              FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z\s]'))
+                            ],
+                            onChanged: (v) => t["nombre_cliente"] = v,
+                            decoration: const InputDecoration(border: InputBorder.none),
+                          ),
+                        ),
+                        DataCell(
+                          TextFormField(
+                            initialValue: t["cedula_cliente"] ?? "",
+                            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                            onChanged: (v) => t["cedula_cliente"] = v,
+                            decoration: const InputDecoration(border: InputBorder.none),
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<String>(
+                            value: t["estudio"],
+                            onChanged: (v) {
+                              setState(() {
+                                t["estudio"] = v!;
+                                if (v != "Ecografía") t["modulo_estudio"] = 1;
+                              });
+                            },
+                            items: const [
+                              DropdownMenuItem(value: "Radiografía", child: Text("Radiografía")),
+                              DropdownMenuItem(value: "Mamografía", child: Text("Mamografía")),
+                              DropdownMenuItem(value: "Ecografía", child: Text("Ecografía")),
+                              DropdownMenuItem(
+                                  value: "Osteodensitometría", child: Text("Osteodensitometría")),
+                            ],
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<int>(
+                            value: int.tryParse(t["modulo_estudio"].toString()) ?? 1,
+                            onChanged: (v) => setState(() => t["modulo_estudio"] = v ?? 1),
+                            items: (t["estudio"] == "Ecografía" ? [1, 2, 3] : [1])
+                                .map((n) =>
+                                    DropdownMenuItem(value: n, child: Text(n.toString())))
+                                .toList(),
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<String>(
+                            value: t["tipo_financiamiento"],
+                            onChanged: (v) => setState(() => t["tipo_financiamiento"] = v),
+                            items: const [
+                              DropdownMenuItem(value: "EPS", child: Text("EPS")),
+                              DropdownMenuItem(
+                                  value: "MP", child: Text("Medicina Prepagada")),
+                              DropdownMenuItem(value: "ASEG", child: Text("Aseguradora")),
+                              DropdownMenuItem(value: "PART", child: Text("Particulares")),
+                              DropdownMenuItem(value: "MAG", child: Text("Magisterio")),
+                              DropdownMenuItem(value: "IPS", child: Text("IPS")),
+                            ],
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<String>(
+                            value: t["preferencial"],
+                            onChanged: (v) => setState(() => t["preferencial"] = v),
+                            items: const [
+                              DropdownMenuItem(value: "SI", child: Text("SI")),
+                              DropdownMenuItem(value: "NO", child: Text("NO")),
+                            ],
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<int>(
+                            value: int.tryParse(t["recepcionista_id"].toString()) ?? 1,
+                            onChanged: (v) =>
+                                setState(() => t["recepcionista_id"] = v ?? 1),
+                            items: [1, 2, 3, 4]
+                                .map((r) =>
+                                    DropdownMenuItem(value: r, child: Text(r.toString())))
+                                .toList(),
+                          ),
+                        ),
+                        DataCell(Text(t["fecha_hora"] ?? "")),
+                        DataCell(
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              IconButton(
+                                icon: const Icon(Icons.save, color: Colors.green),
+                                tooltip: "Guardar",
+                                onPressed: () => guardarCambios(t),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.volume_up, color: Colors.blue),
+                                tooltip: "Llamar",
+                                onPressed: () =>
+                                    llamarTurno(t["id"], int.tryParse(t["modulo_estudio"].toString()) ?? 1),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.send, color: Colors.orange),
+                                tooltip: "Enviar",
+                                onPressed: () =>
+                                    enviarAEstudio(int.parse(t["id"].toString())),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.delete, color: Colors.red),
+                                tooltip: "Eliminar",
+                                onPressed: () => eliminarTurno(t["id"]),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    );
+                  }).toList(),
+                ),
+              ),
+            ),
+    );
+  }
+}
+----------
+portal recepcionista2 
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'dart:convert';
+import 'package:flutter/services.dart';
+
+class Recepcionista2Page extends StatefulWidget {
+  const Recepcionista2Page({super.key});
+
+  @override
+  State<Recepcionista2Page> createState() => _Recepcionista2PageState();
+}
+
+class _Recepcionista2PageState extends State<Recepcionista2Page> {
+  List<dynamic> turnos = [];
+  bool cargando = false;
+
+  // Bloqueos individuales para cada turno
+  Map<int, DateTime> _ultimoLlamadoPorTurno = {};
+
+  Future<void> cargarTurnos() async {
+    setState(() => cargando = true);
+    try {
+      final response =
+          await http.get(Uri.parse('http://192.168.80.80:3000/api/turnos-pendientes'));
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body);
+        setState(() {
+          turnos = data;
+        });
+      }
+    } catch (e) {
+      print("Error al cargar turnos: $e");
+    }
+    setState(() => cargando = false);
+  }
+
+  Future<void> guardarCambios(Map<String, dynamic> t) async {
+    try {
+      final response = await http.put(
+        Uri.parse('http://192.168.80.80:3000/api/actualizar-datos-turno/${t["id"]}'),
+        headers: {"Content-Type": "application/json"},
+        body: json.encode({
+          "nombre": t["nombre_cliente"],
+          "cedula": t["cedula_cliente"],
+          "estudio": t["estudio"],
+          "financiamiento": t["tipo_financiamiento"],
+          "preferencial": t["preferencial"],
+          "modulo_estudio": int.tryParse(t["modulo_estudio"].toString()) ?? 1,
+          "recepcionista_id": int.tryParse(t["recepcionista_id"].toString()) ?? 1,
+        }),
+      );
+
+      if (response.statusCode == 200) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("✅ Cambios guardados correctamente")),
+        );
+        cargarTurnos();
+      } else {
+        print("Error al guardar cambios: ${response.body}");
+      }
+    } catch (e) {
+      print("Error al guardar cambios: $e");
+    }
+  }
+
+  Future<void> llamarTurno(int id, int modulo) async {
+  final ahora = DateTime.now();
+  const recepcionistaId = 2; // ← ID fijo para este portal (Recepcionista 3)
+
+  // Evita que el mismo recepcionista llame dos veces seguidas muy rápido
+  if (_ultimoLlamadoPorTurno[id] != null &&
+      ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds < 10) {
+    final restante = 10 - ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text("🚫 Espere $restante segundos antes de volver a llamar este turno"),
+        backgroundColor: Colors.redAccent,
+      ),
+    );
+    return;
+  }
+
+  _ultimoLlamadoPorTurno[id] = ahora;
+
+  try {
+    final response = await http.put(
+      Uri.parse('http://192.168.80.80:3000/api/turnos/llamar/$id'),
+      headers: {"Content-Type": "application/json"},
+      body: json.encode({
+        "recepcionista_id": recepcionistaId, // ✅ nuevo parámetro obligatorio
+      }),
+    );
+
+    if (response.statusCode == 200) {
+      final data = json.decode(response.body);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("📢 ${data['message']}"),
+          backgroundColor: Colors.green,
+        ),
+      );
+      cargarTurnos();
+    } else {
+      final data = json.decode(response.body);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("⚠️ ${data['message'] ?? 'Error al llamar turno'}"),
+          backgroundColor: Colors.orange,
+        ),
+      );
+    }
+  } catch (e) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text("❌ Error de conexión: $e"),
+        backgroundColor: Colors.red,
+      ),
+    );
+  }
+}
+
+  Future<void> enviarAEstudio(int id) async {
+    try {
+      await http.put(Uri.parse('http://192.168.80.80:3000/api/turnos/enviar-al-estudio/$id'));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text("✅ Enviado a estudio")));
+      cargarTurnos();
+    } catch (e) {
+      print("Error al enviar a estudio: $e");
+    }
+  }
+
+  Future<void> eliminarTurno(int id) async {
+    await http.delete(Uri.parse('http://192.168.80.80:3000/api/eliminar-turno/$id'));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text("❌ Turno eliminado")));
+    cargarTurnos();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    cargarTurnos();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text("Turnos Pendientes - Recepcionista 1"),
+        actions: [
+          IconButton(icon: const Icon(Icons.refresh), onPressed: cargarTurnos),
+          IconButton(
+            icon: const Icon(Icons.logout),
+            onPressed: () => Navigator.pushReplacementNamed(context, '/'),
+          )
+        ],
+      ),
+      body: cargando
+          ? const Center(child: CircularProgressIndicator())
+          : SingleChildScrollView(
+              scrollDirection: Axis.vertical,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: DataTable(
+                  columnSpacing: 25,
+                  columns: const [
+                    DataColumn(label: Text("ID")),
+                    DataColumn(label: Text("Nombre")),
+                    DataColumn(label: Text("Cédula")),
+                    DataColumn(label: Text("Estudio")),
+                    DataColumn(label: Text("Módulo")),
+                    DataColumn(label: Text("Crédito")),
+                    DataColumn(label: Text("Preferencial")),
+                    DataColumn(label: Text("Recepcionista")),
+                    DataColumn(label: Text("Fecha y Hora")),
+                    DataColumn(label: Text("Acciones")),
+                  ],
+                  rows: turnos.map((t) {
+                    return DataRow(
+                      cells: [
+                        DataCell(Text(t["id"].toString())),
+                        DataCell(
+                          TextFormField(
+                            initialValue: t["nombre_cliente"] ?? "",
+                            inputFormatters: [
+                              FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z\s]'))
+                            ],
+                            onChanged: (v) => t["nombre_cliente"] = v,
+                            decoration: const InputDecoration(border: InputBorder.none),
+                          ),
+                        ),
+                        DataCell(
+                          TextFormField(
+                            initialValue: t["cedula_cliente"] ?? "",
+                            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                            onChanged: (v) => t["cedula_cliente"] = v,
+                            decoration: const InputDecoration(border: InputBorder.none),
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<String>(
+                            value: t["estudio"],
+                            onChanged: (v) {
+                              setState(() {
+                                t["estudio"] = v!;
+                                if (v != "Ecografía") t["modulo_estudio"] = 1;
+                              });
+                            },
+                            items: const [
+                              DropdownMenuItem(value: "Radiografía", child: Text("Radiografía")),
+                              DropdownMenuItem(value: "Mamografía", child: Text("Mamografía")),
+                              DropdownMenuItem(value: "Ecografía", child: Text("Ecografía")),
+                              DropdownMenuItem(
+                                  value: "Osteodensitometría", child: Text("Osteodensitometría")),
+                            ],
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<int>(
+                            value: int.tryParse(t["modulo_estudio"].toString()) ?? 1,
+                            onChanged: (v) => setState(() => t["modulo_estudio"] = v ?? 1),
+                            items: (t["estudio"] == "Ecografía" ? [1, 2, 3] : [1])
+                                .map((n) =>
+                                    DropdownMenuItem(value: n, child: Text(n.toString())))
+                                .toList(),
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<String>(
+                            value: t["tipo_financiamiento"],
+                            onChanged: (v) => setState(() => t["tipo_financiamiento"] = v),
+                            items: const [
+                              DropdownMenuItem(value: "EPS", child: Text("EPS")),
+                              DropdownMenuItem(
+                                  value: "MP", child: Text("Medicina Prepagada")),
+                              DropdownMenuItem(value: "ASEG", child: Text("Aseguradora")),
+                              DropdownMenuItem(value: "PART", child: Text("Particulares")),
+                              DropdownMenuItem(value: "MAG", child: Text("Magisterio")),
+                              DropdownMenuItem(value: "IPS", child: Text("IPS")),
+                            ],
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<String>(
+                            value: t["preferencial"],
+                            onChanged: (v) => setState(() => t["preferencial"] = v),
+                            items: const [
+                              DropdownMenuItem(value: "SI", child: Text("SI")),
+                              DropdownMenuItem(value: "NO", child: Text("NO")),
+                            ],
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<int>(
+                            value: int.tryParse(t["recepcionista_id"].toString()) ?? 1,
+                            onChanged: (v) =>
+                                setState(() => t["recepcionista_id"] = v ?? 1),
+                            items: [1, 2, 3, 4]
+                                .map((r) =>
+                                    DropdownMenuItem(value: r, child: Text(r.toString())))
+                                .toList(),
+                          ),
+                        ),
+                        DataCell(Text(t["fecha_hora"] ?? "")),
+                        DataCell(
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              IconButton(
+                                icon: const Icon(Icons.save, color: Colors.green),
+                                tooltip: "Guardar",
+                                onPressed: () => guardarCambios(t),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.volume_up, color: Colors.blue),
+                                tooltip: "Llamar",
+                                onPressed: () =>
+                                    llamarTurno(t["id"], int.tryParse(t["modulo_estudio"].toString()) ?? 1),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.send, color: Colors.orange),
+                                tooltip: "Enviar",
+                                onPressed: () =>
+                                    enviarAEstudio(int.parse(t["id"].toString())),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.delete, color: Colors.red),
+                                tooltip: "Eliminar",
+                                onPressed: () => eliminarTurno(t["id"]),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    );
+                  }).toList(),
+                ),
+              ),
+            ),
+    );
+  }
+}
+------------
+recepcionista 3
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'dart:convert';
+import 'package:flutter/services.dart';
+
+class Recepcionista3Page extends StatefulWidget {
+  const Recepcionista3Page({super.key});
+
+  @override
+  State<Recepcionista3Page> createState() => _Recepcionista3PageState();
+}
+
+class _Recepcionista3PageState extends State<Recepcionista3Page> {
+  List<dynamic> turnos = [];
+  bool cargando = false;
+
+  // Bloqueos individuales para cada turno
+  Map<int, DateTime> _ultimoLlamadoPorTurno = {};
+
+  Future<void> cargarTurnos() async {
+    setState(() => cargando = true);
+    try {
+      final response =
+          await http.get(Uri.parse('http://192.168.80.80:3000/api/turnos-pendientes'));
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body);
+        setState(() {
+          turnos = data;
+        });
+      }
+    } catch (e) {
+      print("Error al cargar turnos: $e");
+    }
+    setState(() => cargando = false);
+  }
+
+  Future<void> guardarCambios(Map<String, dynamic> t) async {
+    try {
+      final response = await http.put(
+        Uri.parse('http://192.168.80.80:3000/api/actualizar-datos-turno/${t["id"]}'),
+        headers: {"Content-Type": "application/json"},
+        body: json.encode({
+          "nombre": t["nombre_cliente"],
+          "cedula": t["cedula_cliente"],
+          "estudio": t["estudio"],
+          "financiamiento": t["tipo_financiamiento"],
+          "preferencial": t["preferencial"],
+          "modulo_estudio": int.tryParse(t["modulo_estudio"].toString()) ?? 1,
+          "recepcionista_id": int.tryParse(t["recepcionista_id"].toString()) ?? 1,
+        }),
+      );
+
+      if (response.statusCode == 200) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("✅ Cambios guardados correctamente")),
+        );
+        cargarTurnos();
+      } else {
+        print("Error al guardar cambios: ${response.body}");
+      }
+    } catch (e) {
+      print("Error al guardar cambios: $e");
+    }
+  }
+
+  Future<void> llamarTurno(int id, int modulo) async {
+  final ahora = DateTime.now();
+  const recepcionistaId = 3; // ← ID fijo para este portal (Recepcionista 3)
+
+  // Evita que el mismo recepcionista llame dos veces seguidas muy rápido
+  if (_ultimoLlamadoPorTurno[id] != null &&
+      ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds < 10) {
+    final restante = 10 - ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text("🚫 Espere $restante segundos antes de volver a llamar este turno"),
+        backgroundColor: Colors.redAccent,
+      ),
+    );
+    return;
+  }
+
+  _ultimoLlamadoPorTurno[id] = ahora;
+
+  try {
+    final response = await http.put(
+      Uri.parse('http://192.168.80.80:3000/api/turnos/llamar/$id'),
+      headers: {"Content-Type": "application/json"},
+      body: json.encode({
+        "recepcionista_id": recepcionistaId, // ✅ nuevo parámetro obligatorio
+      }),
+    );
+
+    if (response.statusCode == 200) {
+      final data = json.decode(response.body);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("📢 ${data['message']}"),
+          backgroundColor: Colors.green,
+        ),
+      );
+      cargarTurnos();
+    } else {
+      final data = json.decode(response.body);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("⚠️ ${data['message'] ?? 'Error al llamar turno'}"),
+          backgroundColor: Colors.orange,
+        ),
+      );
+    }
+  } catch (e) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text("❌ Error de conexión: $e"),
+        backgroundColor: Colors.red,
+      ),
+    );
+  }
+}
+
+  Future<void> enviarAEstudio(int id) async {
+    try {
+      await http.put(Uri.parse('http://192.168.80.80:3000/api/turnos/enviar-al-estudio/$id'));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text("✅ Enviado a estudio")));
+      cargarTurnos();
+    } catch (e) {
+      print("Error al enviar a estudio: $e");
+    }
+  }
+
+  Future<void> eliminarTurno(int id) async {
+    await http.delete(Uri.parse('http://192.168.80.80:3000/api/eliminar-turno/$id'));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text("❌ Turno eliminado")));
+    cargarTurnos();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    cargarTurnos();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text("Turnos Pendientes - Recepcionista 3"),
+        actions: [
+          IconButton(icon: const Icon(Icons.refresh), onPressed: cargarTurnos),
+          IconButton(
+            icon: const Icon(Icons.logout),
+            onPressed: () => Navigator.pushReplacementNamed(context, '/'),
+          )
+        ],
+      ),
+      body: cargando
+          ? const Center(child: CircularProgressIndicator())
+          : SingleChildScrollView(
+              scrollDirection: Axis.vertical,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: DataTable(
+                  columnSpacing: 25,
+                  columns: const [
+                    DataColumn(label: Text("ID")),
+                    DataColumn(label: Text("Nombre")),
+                    DataColumn(label: Text("Cédula")),
+                    DataColumn(label: Text("Estudio")),
+                    DataColumn(label: Text("Módulo")),
+                    DataColumn(label: Text("Crédito")),
+                    DataColumn(label: Text("Preferencial")),
+                    DataColumn(label: Text("Recepcionista")),
+                    DataColumn(label: Text("Fecha y Hora")),
+                    DataColumn(label: Text("Acciones")),
+                  ],
+                  rows: turnos.map((t) {
+                    return DataRow(
+                      cells: [
+                        DataCell(Text(t["id"].toString())),
+                        DataCell(
+                          TextFormField(
+                            initialValue: t["nombre_cliente"] ?? "",
+                            inputFormatters: [
+                              FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z\s]'))
+                            ],
+                            onChanged: (v) => t["nombre_cliente"] = v,
+                            decoration: const InputDecoration(border: InputBorder.none),
+                          ),
+                        ),
+                        DataCell(
+                          TextFormField(
+                            initialValue: t["cedula_cliente"] ?? "",
+                            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                            onChanged: (v) => t["cedula_cliente"] = v,
+                            decoration: const InputDecoration(border: InputBorder.none),
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<String>(
+                            value: t["estudio"],
+                            onChanged: (v) {
+                              setState(() {
+                                t["estudio"] = v!;
+                                if (v != "Ecografía") t["modulo_estudio"] = 1;
+                              });
+                            },
+                            items: const [
+                              DropdownMenuItem(value: "Radiografía", child: Text("Radiografía")),
+                              DropdownMenuItem(value: "Mamografía", child: Text("Mamografía")),
+                              DropdownMenuItem(value: "Ecografía", child: Text("Ecografía")),
+                              DropdownMenuItem(
+                                  value: "Osteodensitometría", child: Text("Osteodensitometría")),
+                            ],
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<int>(
+                            value: int.tryParse(t["modulo_estudio"].toString()) ?? 1,
+                            onChanged: (v) => setState(() => t["modulo_estudio"] = v ?? 1),
+                            items: (t["estudio"] == "Ecografía" ? [1, 2, 3] : [1])
+                                .map((n) =>
+                                    DropdownMenuItem(value: n, child: Text(n.toString())))
+                                .toList(),
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<String>(
+                            value: t["tipo_financiamiento"],
+                            onChanged: (v) => setState(() => t["tipo_financiamiento"] = v),
+                            items: const [
+                              DropdownMenuItem(value: "EPS", child: Text("EPS")),
+                              DropdownMenuItem(
+                                  value: "MP", child: Text("Medicina Prepagada")),
+                              DropdownMenuItem(value: "ASEG", child: Text("Aseguradora")),
+                              DropdownMenuItem(value: "PART", child: Text("Particulares")),
+                              DropdownMenuItem(value: "MAG", child: Text("Magisterio")),
+                              DropdownMenuItem(value: "IPS", child: Text("IPS")),
+                            ],
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<String>(
+                            value: t["preferencial"],
+                            onChanged: (v) => setState(() => t["preferencial"] = v),
+                            items: const [
+                              DropdownMenuItem(value: "SI", child: Text("SI")),
+                              DropdownMenuItem(value: "NO", child: Text("NO")),
+                            ],
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<int>(
+                            value: int.tryParse(t["recepcionista_id"].toString()) ?? 1,
+                            onChanged: (v) =>
+                                setState(() => t["recepcionista_id"] = v ?? 1),
+                            items: [1, 2, 3, 4]
+                                .map((r) =>
+                                    DropdownMenuItem(value: r, child: Text(r.toString())))
+                                .toList(),
+                          ),
+                        ),
+                        DataCell(Text(t["fecha_hora"] ?? "")),
+                        DataCell(
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              IconButton(
+                                icon: const Icon(Icons.save, color: Colors.green),
+                                tooltip: "Guardar",
+                                onPressed: () => guardarCambios(t),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.volume_up, color: Colors.blue),
+                                tooltip: "Llamar",
+                                onPressed: () =>
+                                    llamarTurno(t["id"], int.tryParse(t["modulo_estudio"].toString()) ?? 1),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.send, color: Colors.orange),
+                                tooltip: "Enviar",
+                                onPressed: () =>
+                                    enviarAEstudio(int.parse(t["id"].toString())),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.delete, color: Colors.red),
+                                tooltip: "Eliminar",
+                                onPressed: () => eliminarTurno(t["id"]),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    );
+                  }).toList(),
+                ),
+              ),
+            ),
+    );
+  }
+}
+---------------
+recepcionista 4 
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'dart:convert';
+import 'package:flutter/services.dart';
+
+class Recepcionista4Page extends StatefulWidget {
+  const Recepcionista4Page({super.key});
+
+  @override
+  State<Recepcionista4Page> createState() => _Recepcionista4PageState();
+}
+
+class _Recepcionista4PageState extends State<Recepcionista4Page> {
+  List<dynamic> turnos = [];
+  bool cargando = false;
+
+  // Bloqueos individuales para cada turno
+  Map<int, DateTime> _ultimoLlamadoPorTurno = {};
+
+  Future<void> cargarTurnos() async {
+    setState(() => cargando = true);
+    try {
+      final response =
+          await http.get(Uri.parse('http://192.168.80.80:3000/api/turnos-pendientes'));
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body);
+        setState(() {
+          turnos = data;
+        });
+      }
+    } catch (e) {
+      print("Error al cargar turnos: $e");
+    }
+    setState(() => cargando = false);
+  }
+
+  Future<void> guardarCambios(Map<String, dynamic> t) async {
+    try {
+      final response = await http.put(
+        Uri.parse('http://192.168.80.80:3000/api/actualizar-datos-turno/${t["id"]}'),
+        headers: {"Content-Type": "application/json"},
+        body: json.encode({
+          "nombre": t["nombre_cliente"],
+          "cedula": t["cedula_cliente"],
+          "estudio": t["estudio"],
+          "financiamiento": t["tipo_financiamiento"],
+          "preferencial": t["preferencial"],
+          "modulo_estudio": int.tryParse(t["modulo_estudio"].toString()) ?? 1,
+          "recepcionista_id": int.tryParse(t["recepcionista_id"].toString()) ?? 1,
+        }),
+      );
+
+      if (response.statusCode == 200) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("✅ Cambios guardados correctamente")),
+        );
+        cargarTurnos();
+      } else {
+        print("Error al guardar cambios: ${response.body}");
+      }
+    } catch (e) {
+      print("Error al guardar cambios: $e");
+    }
+  }
+
+  Future<void> llamarTurno(int id, int modulo) async {
+  final ahora = DateTime.now();
+  const recepcionistaId = 4; // ← ID fijo para este portal (Recepcionista 3)
+
+  // Evita que el mismo recepcionista llame dos veces seguidas muy rápido
+  if (_ultimoLlamadoPorTurno[id] != null &&
+      ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds < 10) {
+    final restante = 10 - ahora.difference(_ultimoLlamadoPorTurno[id]!).inSeconds;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text("🚫 Espere $restante segundos antes de volver a llamar este turno"),
+        backgroundColor: Colors.redAccent,
+      ),
+    );
+    return;
+  }
+
+  _ultimoLlamadoPorTurno[id] = ahora;
+
+  try {
+    final response = await http.put(
+      Uri.parse('http://192.168.80.80:3000/api/turnos/llamar/$id'),
+      headers: {"Content-Type": "application/json"},
+      body: json.encode({
+        "recepcionista_id": recepcionistaId, // ✅ nuevo parámetro obligatorio
+      }),
+    );
+
+    if (response.statusCode == 200) {
+      final data = json.decode(response.body);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("📢 ${data['message']}"),
+          backgroundColor: Colors.green,
+        ),
+      );
+      cargarTurnos();
+    } else {
+      final data = json.decode(response.body);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("⚠️ ${data['message'] ?? 'Error al llamar turno'}"),
+          backgroundColor: Colors.orange,
+        ),
+      );
+    }
+  } catch (e) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text("❌ Error de conexión: $e"),
+        backgroundColor: Colors.red,
+      ),
+    );
+  }
+}
+
+  Future<void> enviarAEstudio(int id) async {
+    try {
+      await http.put(Uri.parse('http://192.168.80.80:3000/api/turnos/enviar-al-estudio/$id'));
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text("✅ Enviado a estudio")));
+      cargarTurnos();
+    } catch (e) {
+      print("Error al enviar a estudio: $e");
+    }
+  }
+
+  Future<void> eliminarTurno(int id) async {
+    await http.delete(Uri.parse('http://192.168.80.80:3000/api/eliminar-turno/$id'));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text("❌ Turno eliminado")));
+    cargarTurnos();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    cargarTurnos();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text("Turnos Pendientes - Recepcionista 4"),
+        actions: [
+          IconButton(icon: const Icon(Icons.refresh), onPressed: cargarTurnos),
+          IconButton(
+            icon: const Icon(Icons.logout),
+            onPressed: () => Navigator.pushReplacementNamed(context, '/'),
+          )
+        ],
+      ),
+      body: cargando
+          ? const Center(child: CircularProgressIndicator())
+          : SingleChildScrollView(
+              scrollDirection: Axis.vertical,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: DataTable(
+                  columnSpacing: 25,
+                  columns: const [
+                    DataColumn(label: Text("ID")),
+                    DataColumn(label: Text("Nombre")),
+                    DataColumn(label: Text("Cédula")),
+                    DataColumn(label: Text("Estudio")),
+                    DataColumn(label: Text("Módulo")),
+                    DataColumn(label: Text("Crédito")),
+                    DataColumn(label: Text("Preferencial")),
+                    DataColumn(label: Text("Recepcionista")),
+                    DataColumn(label: Text("Fecha y Hora")),
+                    DataColumn(label: Text("Acciones")),
+                  ],
+                  rows: turnos.map((t) {
+                    return DataRow(
+                      cells: [
+                        DataCell(Text(t["id"].toString())),
+                        DataCell(
+                          TextFormField(
+                            initialValue: t["nombre_cliente"] ?? "",
+                            inputFormatters: [
+                              FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z\s]'))
+                            ],
+                            onChanged: (v) => t["nombre_cliente"] = v,
+                            decoration: const InputDecoration(border: InputBorder.none),
+                          ),
+                        ),
+                        DataCell(
+                          TextFormField(
+                            initialValue: t["cedula_cliente"] ?? "",
+                            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                            onChanged: (v) => t["cedula_cliente"] = v,
+                            decoration: const InputDecoration(border: InputBorder.none),
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<String>(
+                            value: t["estudio"],
+                            onChanged: (v) {
+                              setState(() {
+                                t["estudio"] = v!;
+                                if (v != "Ecografía") t["modulo_estudio"] = 1;
+                              });
+                            },
+                            items: const [
+                              DropdownMenuItem(value: "Radiografía", child: Text("Radiografía")),
+                              DropdownMenuItem(value: "Mamografía", child: Text("Mamografía")),
+                              DropdownMenuItem(value: "Ecografía", child: Text("Ecografía")),
+                              DropdownMenuItem(
+                                  value: "Osteodensitometría", child: Text("Osteodensitometría")),
+                            ],
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<int>(
+                            value: int.tryParse(t["modulo_estudio"].toString()) ?? 1,
+                            onChanged: (v) => setState(() => t["modulo_estudio"] = v ?? 1),
+                            items: (t["estudio"] == "Ecografía" ? [1, 2, 3] : [1])
+                                .map((n) =>
+                                    DropdownMenuItem(value: n, child: Text(n.toString())))
+                                .toList(),
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<String>(
+                            value: t["tipo_financiamiento"],
+                            onChanged: (v) => setState(() => t["tipo_financiamiento"] = v),
+                            items: const [
+                              DropdownMenuItem(value: "EPS", child: Text("EPS")),
+                              DropdownMenuItem(
+                                  value: "MP", child: Text("Medicina Prepagada")),
+                              DropdownMenuItem(value: "ASEG", child: Text("Aseguradora")),
+                              DropdownMenuItem(value: "PART", child: Text("Particulares")),
+                              DropdownMenuItem(value: "MAG", child: Text("Magisterio")),
+                              DropdownMenuItem(value: "IPS", child: Text("IPS")),
+                            ],
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<String>(
+                            value: t["preferencial"],
+                            onChanged: (v) => setState(() => t["preferencial"] = v),
+                            items: const [
+                              DropdownMenuItem(value: "SI", child: Text("SI")),
+                              DropdownMenuItem(value: "NO", child: Text("NO")),
+                            ],
+                          ),
+                        ),
+                        DataCell(
+                          DropdownButton<int>(
+                            value: int.tryParse(t["recepcionista_id"].toString()) ?? 1,
+                            onChanged: (v) =>
+                                setState(() => t["recepcionista_id"] = v ?? 1),
+                            items: [1, 2, 3, 4]
+                                .map((r) =>
+                                    DropdownMenuItem(value: r, child: Text(r.toString())))
+                                .toList(),
+                          ),
+                        ),
+                        DataCell(Text(t["fecha_hora"] ?? "")),
+                        DataCell(
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              IconButton(
+                                icon: const Icon(Icons.save, color: Colors.green),
+                                tooltip: "Guardar",
+                                onPressed: () => guardarCambios(t),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.volume_up, color: Colors.blue),
+                                tooltip: "Llamar",
+                                onPressed: () =>
+                                    llamarTurno(t["id"], int.tryParse(t["modulo_estudio"].toString()) ?? 1),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.send, color: Colors.orange),
+                                tooltip: "Enviar",
+                                onPressed: () =>
+                                    enviarAEstudio(int.parse(t["id"].toString())),
+                              ),
+                              IconButton(
+                                icon: const Icon(Icons.delete, color: Colors.red),
+                                tooltip: "Eliminar",
+                                onPressed: () => eliminarTurno(t["id"]),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    );
+                  }).toList(),
+                ),
+              ),
+            ),
+    );
+  }
+}
+--------------------------
+services 
+import 'dart:convert';
+import 'dart:io';
+import 'package:dio/dio.dart';
+import 'package:path/path.dart' as p;
+
+class ApiService {
+  late Dio _dio;
+
+  ApiService() {
+    final config = _loadConfig();
+    final baseUrl = 'http://${config['server_ip']}:${config['server_port']}';
+    _dio = Dio(BaseOptions(
+      baseUrl: baseUrl,
+      connectTimeout: const Duration(seconds: 5),
+      receiveTimeout: const Duration(seconds: 5),
+    ));
+  }
+
+  Map<String, dynamic> _loadConfig() {
+    try {
+      // 🧩 1️⃣ Rutas posibles donde podría estar el archivo
+      final posiblesRutas = [
+        // Ruta donde el configurador lo guarda
+        'C:\\Program Files\\Imagenologia\\flutter_frontend\\config.json',
+
+        // Carpeta local del ejecutable (.exe)
+        p.join(Directory.current.path, 'config.json'),
+
+        // Carpeta AppData (ideal para futuras versiones del configurador)
+        p.join(
+          Platform.environment['APPDATA'] ?? '',
+          'turnero',
+          'config.json',
+        ),
+      ];
+
+      for (var ruta in posiblesRutas) {
+        final file = File(ruta);
+        if (file.existsSync()) {
+          print('✅ Configuración cargada desde: $ruta');
+          final jsonStr = file.readAsStringSync();
+          return jsonDecode(jsonStr);
+        }
+      }
+
+      print('⚠️ No se encontró config.json en ninguna ruta conocida.');
+      return {
+        'server_ip': 'localhost',
+        'server_port': 3000,
+      };
+    } catch (e) {
+      print('❌ Error leyendo config.json: $e');
+      return {
+        'server_ip': 'localhost',
+        'server_port': 3000,
+      };
+    }
+  }
+
+  Future<Map<String, dynamic>> login(String usuario, String password) async {
+    try {
+      final response = await _dio.post(
+        '/login',
+        data: {'usuario': usuario, 'password': password},
+      );
+
+      if (response.statusCode == 200) {
+        return response.data;
+      } else {
+        return {'success': false, 'message': 'Error al conectar con el servidor'};
+      }
+    } catch (e) {
+      return {'success': false, 'message': 'Error de conexión: $e'};
+    }
+  }
+}
+------------------
+main 
+
+import 'package:flutter/material.dart';
+import 'pages/login_page.dart';
+import 'pages/admin_page.dart';
+import 'pages/recepcionista1_page.dart';
+import 'pages/recepcionista2_page.dart';
+import 'pages/recepcionista3_page.dart';
+import 'pages/recepcionista4_page.dart';
+import 'pages/mamografia_page.dart';
+import 'pages/ecografia1_page.dart';
+import 'pages/ecografia2_page.dart';
+import 'pages/ecografia3_page.dart';
+import 'pages/osteodensitometria_page.dart';
+import 'pages/radiografia_page.dart';
+import 'pages/cambiar_credenciales_page.dart';
+
+void main() {
+  runApp(const MyApp());
+}
+
+class MyApp extends StatelessWidget {
+  const MyApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Sistema de Turnos',
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
+        useMaterial3: true,
+      ),
+      debugShowCheckedModeBanner: false,
+      initialRoute: '/',
+      routes: {
+        '/': (context) => const LoginPage(),
+        '/admin': (context) => const AdminPage(),
+        '/cambiar-credenciales': (context) => const CambiarCredencialesPage(),
+
+        // 👇 Agregamos esta para evitar el error
+        '/recepcionista': (context) => const Recepcionista1Page(),
+        '/recepcionista2': (context) => const Recepcionista2Page(),
+        '/recepcionista3': (context) => const Recepcionista3Page(),
+        '/recepcionista4': (context) => const Recepcionista4Page(),
+
+        '/mamografia': (context) => const MamografiaPage(),
+        '/ecografia1': (context) => const Ecografia1Page(),
+        '/ecografia2': (context) => const Ecografia2Page(),
+        '/ecografia3': (context) => const Ecografia3Page(),
+        '/osteodensitometria': (context) => const OsteodensitometriaPage(),
+        '/radiografia': (context) => const RadiografiaPage(),
+      },
+    );
+  }
+}
+------------------------------------

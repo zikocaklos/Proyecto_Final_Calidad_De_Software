@@ -1,0 +1,59 @@
+# Ignorar variables de entorno
+.env
+
+# Ignorar node_modules
+node_modules/
+
+# Ignorar logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+lerna-debug.log*
+
+# Ignorar archivos de sistema
+.DS_Store
+Thumbs.db
+
+# Ignorar archivos temporales
+*.tmp
+*.temp
+*.swp
+*.swo
+
+# Flutter
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+pubspec.lock
+build/
+.dart_tool/
+.fvm/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Electron / Build
+dist/
+release/
+*.exe
+*.dmg
+*.pkg
+*.deb
+
+# Database dumps (si aplica)
+*.sql.bak
+*.db.bak
+
+# Logs adicionales
+logs/
+*.out

@@ -1,0 +1,41 @@
+{
+  "name": "gestor-turnos",
+  "version": "1.0.0",
+  "description": "App escritorio Turnos Médicos",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "server": "cd backend && node server.js",
+    "dist": "electron-builder"
+  },
+  "build": {
+    "appId": "com.tuempresa.turnos",
+    "productName": "Gestor de Turnos Médicos",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "**/*",
+      "!node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}",
+      "!**/node_modules/.bin",
+      "!**/*.map"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "icono.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": true,
+      "allowToChangeInstallationDirectory": true
+    }
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2",
+    "electron": "^28.0.0",
+    "electron-builder": "^24.13.1"
+  },
+  "dependencies": {
+    "express-session": "^1.18.2"
+  }
+}
